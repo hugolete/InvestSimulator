@@ -1,7 +1,6 @@
 import asyncio
 import json
 import os
-import yfinance as yf
 import pandas as pd
 from datetime import datetime, timedelta, timezone
 import requests
@@ -9,8 +8,8 @@ import websockets
 from fastapi import HTTPException
 from api.db.db import SessionLocal
 from api.db.models import Asset
+from api.services.yahoo import get_history, get_histories, last_close
 from dotenv import load_dotenv
-import time
 
 
 load_dotenv()
@@ -20,10 +19,9 @@ prices = {}
 
 
 async def start_finnhub_ws():
-    db = SessionLocal()
-
-    # Récupère tous les symboles "stock" et "etf" depuis la DB
-    symbols = [a.symbol for a in db.query(Asset).filter(Asset.type.in_(["stock", "etf"])).all()]
+    # Récupère tous les symboles "stock" et "etf" depuis la DB (session fermée tout de suite)
+    with SessionLocal() as db:
+        symbols = [a.symbol for a in db.query(Asset).filter(Asset.type.in_(["stock", "etf"])).all()]
 
     url = f"wss://ws.finnhub.io?token={os.getenv('FINNHUB_TOKEN')}"
 
@@ -105,49 +103,19 @@ def get_stock_price(symbol: str):
         print(f"❌ {symbol}: Erreur - {e}")
         return None"""
 
-    try:
-        data = yf.download(
-            tickers=symbol,
-            period="1d",
-            interval="1m",
-            progress=False,
-            multi_level_index=False  # sinon data['Close'] est un DataFrame (colonne par ticker) et float() échoue
-        )
+    last_quote = last_close(get_history(symbol, period="1d", interval="1m"))
 
-        if data.empty:
-            return None
-
-        last_quote = round(float(data['Close'].dropna().iloc[-1]), 2)
+    if last_quote is not None:
         prices[symbol] = last_quote
 
-        return last_quote
-
-    except Exception as e:
-        print(f"❌ {symbol}: Erreur - {e}")
-        return None
+    return last_quote
 
 
 def get_stock_prices(tickers):
-    data = yf.download(
-        tickers=" ".join(tickers),
-        period="1d",
-        interval="1m",
-        group_by="ticker",
-        threads=True,
-        progress=False
-    )
+    """Dernier prix de chaque ticker ({symbole: prix ou None}), téléchargés en parallèle dans le pool yfinance."""
+    histories = get_histories(tickers, period="1d", interval="1m")
 
-    prices = {}
-    for ticker in tickers:
-        try:
-            if len(tickers) == 1:
-                prices[ticker] = round(float(data['Close'].dropna().iloc[-1]), 2)
-            else:
-                prices[ticker] = round(float(data[ticker]['Close'].dropna().iloc[-1]), 2)
-        except:
-            prices[ticker] = None
-
-    return prices
+    return {ticker: last_close(df) for ticker, df in histories.items()}
 
 
 def get_stock_history(symbol:str,period:str,full_history:bool=False):
@@ -179,29 +147,18 @@ def get_stock_history(symbol:str,period:str,full_history:bool=False):
     now = datetime.now(timezone.utc)
     target_time = now - deltas[period]
 
-    df = yf.download(symbol, period=yf_period, interval=interval, progress=False)
+    df = get_history(symbol, period=yf_period, interval=interval)
 
     if df.empty:
         raise HTTPException(status_code=404, detail="Aucune donnée trouvée")
     else:
         df.index = pd.to_datetime(df.index, utc=True)
 
-        if isinstance(df.columns, pd.MultiIndex):
-            df.columns = [col[0] for col in df.columns]
-
         if period == "1d" and not full_history:
-            df_daily = yf.download(symbol, period="5d", interval="1d", progress=False)
-
-            if isinstance(df_daily.columns, pd.MultiIndex):
-                df_daily.columns = [col[0] for col in df_daily.columns]
+            df_daily = get_history(symbol, period="5d", interval="1d")
 
             if not df_daily.empty and len(df_daily) >= 2:
-                close_val = df_daily['Close'].iloc[-2]
-
-                if hasattr(close_val, 'iloc'):
-                    close_val = close_val.iloc[0]
-
-                return float(close_val)
+                return float(df_daily['Close'].iloc[-2])
 
             return 0.0
 
@@ -230,13 +187,7 @@ def get_stock_history(symbol:str,period:str,full_history:bool=False):
 
         closest_idx = df.index.get_indexer([target_time], method="nearest")[0]
 
-        close_val = df.iloc[closest_idx]["Close"]
-
-        # Si c'est une Series (multi-index), prendre la première valeur
-        if hasattr(close_val, 'iloc'):
-            close_val = close_val.iloc[0]
-
-        past_price = float(close_val)
+        past_price = float(df.iloc[closest_idx]["Close"])
         #print(f"Il y a {period} : {round(past_price, 2)} USD")
 
     return past_price

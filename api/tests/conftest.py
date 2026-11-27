@@ -22,10 +22,19 @@ def make_fake_df():
 @pytest.fixture(scope="session", autouse=True)
 def mock_yfinance():
     """Mock yfinance pour toute la session — évite les rate limits"""
+    from api.services import yahoo
+
+    real_fetch_history = yahoo.fetch_history
     fake_df = make_fake_df()
-    with patch("api.services.finnhub_ws.yf.download", return_value=fake_df), \
-         patch("api.services.prices.yf.download", return_value=fake_df):
-        yield
+
+    with patch("api.services.yahoo.fetch_history", return_value=fake_df):
+        yield real_fetch_history
+
+
+@pytest.fixture
+def real_fetch_history(mock_yfinance):
+    """La vraie yahoo.fetch_history (remplacée par un mock pour toute la session), pour la tester avec yf.Ticker mocké."""
+    return mock_yfinance
 
 
 @pytest.fixture(autouse=True)

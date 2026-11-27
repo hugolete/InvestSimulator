@@ -10,14 +10,15 @@ prices = {}
 
 
 async def start_binance_ws():
-    db = SessionLocal()
+    # Récupérer tous les symboles crypto depuis la DB (session fermée tout de suite)
+    with SessionLocal() as db:
+        symbols = [a.symbol for a in db.query(Asset).filter(Asset.type == "crypto").all()]
+
     client = await AsyncClient.create()
     bm = BinanceSocketManager(client)
 
     """ts = bm.symbol_ticker_socket("BTCUSDT")  # pour un seul symbole
     # ts = bm.ticker_socket()  # pour tous"""
-    # Récupérer tous les symboles crypto depuis la DB
-    symbols = [a.symbol for a in db.query(Asset).filter(Asset.type == "crypto").all()]
 
     tasks = []
     for s in symbols:

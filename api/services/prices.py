@@ -1,10 +1,9 @@
 import math
-import yfinance as yf
-import pandas as pd
 from api.db.db import SessionLocal
 from api.db.models import Asset
 from api.services.binance_ws import get_crypto_price, get_binance_history
 from api.services.finnhub_ws import get_stock_price, get_stock_history
+from api.services.yahoo import get_histories
 
 
 def get_prix(asset_id:int):
@@ -93,30 +92,21 @@ def calculate_percentage_bulk(db):
         except:
             results.append({"symbol": asset.symbol, "percentage": 0.0})
 
-    # --- STOCKS/ETF : un seul download pour tous ---
+    # --- STOCKS/ETF : téléchargés en parallèle dans le pool yfinance ---
     if stock_assets:
         symbols = [a.symbol for a in stock_assets]
         try:
-            df_daily = yf.download(
-                " ".join(symbols),
-                period="5d",
-                interval="1d",
-                group_by="ticker",
-                threads=True,
-                progress=False
-            )
-
-            if isinstance(df_daily.columns, pd.MultiIndex):
-                pass  # garder le multi-index pour accès par ticker
+            histories = get_histories(symbols, period="5d", interval="1d")
 
             for asset in stock_assets:
                 try:
-                    if len(symbols) == 1:
-                        close_series = df_daily['Close']
-                    else:
-                        close_series = df_daily[asset.symbol]['Close']
+                    df_daily = histories[asset.symbol]
 
-                    close_series = close_series.dropna()
+                    if df_daily.empty or "Close" not in df_daily:
+                        results.append({"symbol": asset.symbol, "percentage": 0.0})
+                        continue
+
+                    close_series = df_daily['Close'].dropna()
 
                     if len(close_series) < 2:
                         results.append({"symbol": asset.symbol, "percentage": 0.0})

@@ -607,7 +607,7 @@ class TestCalculatePercentageBulk:
 
         with patch("api.services.prices.get_price_history", return_value=60000.0), \
              patch("api.services.prices.get_prix", return_value=61000.0), \
-             patch("api.services.prices.yf.download", return_value=mock_df):
+             patch("api.services.yahoo.fetch_history", return_value=mock_df):
 
             from api.services.prices import calculate_percentage_bulk
             results = calculate_percentage_bulk(db)
@@ -637,7 +637,7 @@ class TestCalculatePercentageBulk:
 
         with patch("api.services.prices.get_price_history", return_value=100.0), \
              patch("api.services.prices.get_prix", return_value=110.0), \
-             patch("api.services.prices.yf.download", return_value=mock_df):
+             patch("api.services.yahoo.fetch_history", return_value=mock_df):
 
             from api.services.prices import calculate_percentage_bulk
             results = calculate_percentage_bulk(db)
@@ -834,7 +834,7 @@ class TestRegressions:
         from api.services import finnhub_ws
         finnhub_ws.prices["AAPL"] = 255.89
 
-        with patch("api.services.finnhub_ws.yf.download") as mock_yf:
+        with patch("api.services.yahoo.fetch_history") as mock_yf:
             from api.services.finnhub_ws import get_stock_price
             result = get_stock_price("AAPL")
 
@@ -860,7 +860,7 @@ class TestGetStockHistory:
         df_intraday = self._make_df([250, 251, 252, 253, 254], "15min")
         df_daily = self._make_df([100, 200, 250, 253, 255])  # iloc[-2] = 253
 
-        with patch("api.services.finnhub_ws.yf.download", side_effect=[df_intraday, df_daily]):
+        with patch("api.services.yahoo.fetch_history", side_effect=[df_intraday, df_daily]):
             from api.services.finnhub_ws import get_stock_history
             result = get_stock_history("AAPL", "1d")
 
@@ -874,7 +874,7 @@ class TestGetStockHistory:
         df_intraday = self._make_df([255])
         df_daily = self._make_df([255])  # 1 seule bougie, pas de "veille"
 
-        with patch("api.services.finnhub_ws.yf.download", side_effect=[df_intraday, df_daily]):
+        with patch("api.services.yahoo.fetch_history", side_effect=[df_intraday, df_daily]):
             from api.services.finnhub_ws import get_stock_history
             result = get_stock_history("AAPL", "1d")
 
@@ -894,7 +894,7 @@ class TestGetStockHistory:
         )
         df = pd.DataFrame({"Close": [255.0] * 100}, index=past_index)
 
-        with patch("api.services.finnhub_ws.yf.download", return_value=df), \
+        with patch("api.services.yahoo.fetch_history", return_value=df), \
              patch("api.services.finnhub_ws.get_stock_price", return_value=255.89):
             from api.services.finnhub_ws import get_stock_history
             data, latest = get_stock_history("AAPL", "1h", full_history=True)
@@ -904,20 +904,15 @@ class TestGetStockHistory:
             assert latest == 255.89
 
     def test_multi_index_close_val_is_float(self):
-        """Régression : close_val peut être une Series pandas (multi-index) → doit être float"""
+        """Régression : le prix passé doit être un float (avant : Series pandas avec le multi-index de yf.download)"""
         import pandas as pd
-        import numpy as np
-        from datetime import datetime, timedelta, timezone
+        from datetime import datetime, timezone
 
-        # Simuler un multi-index yfinance
         now = datetime.now(timezone.utc)
         index = pd.date_range(end=now, periods=50, freq="1min", tz="UTC")
         df = pd.DataFrame({"Close": [255.0] * 50}, index=index)
 
-        # close_val sera une Series, pas un float
-        series_val = pd.Series([255.0], index=["AAPL"])
-
-        with patch("api.services.finnhub_ws.yf.download", return_value=df):
+        with patch("api.services.yahoo.fetch_history", return_value=df):
             # Vérifie que get_stock_history retourne bien un float
             from api.services.finnhub_ws import get_stock_history
             result = get_stock_history("AAPL", "1h")
@@ -929,7 +924,7 @@ class TestGetStockHistory:
 
         empty_df = pd.DataFrame()
 
-        with patch("api.services.finnhub_ws.yf.download", return_value=empty_df):
+        with patch("api.services.yahoo.fetch_history", return_value=empty_df):
             from api.services.finnhub_ws import get_stock_history
             from fastapi import HTTPException
 
@@ -943,15 +938,15 @@ class TestGetStockHistory:
 # Tests : get_stock_prices (batch)
 # ─────────────────────────────────────────────
 class TestGetStockPrices:
-    def test_single_ticker_no_multi_index(self):
-        """Régression : 1 seul ticker → yfinance ne crée pas de multi-index"""
+    def test_single_ticker(self):
+        """Régression : 1 seul ticker → son dernier prix (avant : cas particulier du multi-index de yf.download)"""
         import pandas as pd
         from datetime import datetime, timezone
 
         index = pd.date_range(end=datetime.now(timezone.utc), periods=10, freq="1min", tz="UTC")
         df = pd.DataFrame({"Close": [255.0] * 10}, index=index)
 
-        with patch("api.services.finnhub_ws.yf.download", return_value=df):
+        with patch("api.services.yahoo.fetch_history", return_value=df):
             from api.services.finnhub_ws import get_stock_prices
             result = get_stock_prices(["AAPL"])
 
@@ -964,20 +959,16 @@ class TestGetStockPrices:
         from datetime import datetime, timezone
 
         index = pd.date_range(end=datetime.now(timezone.utc), periods=10, freq="1min", tz="UTC")
-        arrays = [["AAPL", "AAPL", "MSFT", "MSFT"], ["Close", "Open", "Close", "Open"]]
-        multi_idx = pd.MultiIndex.from_arrays(arrays)
-        df = pd.DataFrame(
-            [[255.0, 254.0, 373.0, 372.0]] * 10,
-            index=index,
-            columns=multi_idx
-        )
+        frames = {
+            "AAPL": pd.DataFrame({"Close": [255.0] * 10}, index=index),
+            "MSFT": pd.DataFrame({"Close": [373.0] * 10}, index=index),
+        }
 
-        with patch("api.services.finnhub_ws.yf.download", return_value=df):
+        with patch("api.services.yahoo.fetch_history", side_effect=lambda symbol, period, interval: frames[symbol]):
             from api.services.finnhub_ws import get_stock_prices
             result = get_stock_prices(["AAPL", "MSFT"])
 
-            assert "AAPL" in result
-            assert "MSFT" in result
+            assert result == {"AAPL": 255.0, "MSFT": 373.0}
 
     def test_invalid_ticker_returns_none(self):
         """Régression : ticker invalide → None, pas d'exception"""
@@ -987,11 +978,87 @@ class TestGetStockPrices:
         index = pd.date_range(end=datetime.now(timezone.utc), periods=10, freq="1min", tz="UTC")
         df = pd.DataFrame({"Close": [255.0] * 10}, index=index)
 
-        with patch("api.services.finnhub_ws.yf.download", return_value=df):
+        def fake_fetch(symbol, period, interval):
+            if symbol == "INVALID_XYZ":
+                return pd.DataFrame()  # yfinance : "possibly delisted" → DataFrame vide
+
+            return df
+
+        with patch("api.services.yahoo.fetch_history", side_effect=fake_fetch):
             from api.services.finnhub_ws import get_stock_prices
             result = get_stock_prices(["AAPL", "INVALID_XYZ"])
 
-            assert result.get("INVALID_XYZ") is None
+            assert result["AAPL"] == 255.0
+            assert result["INVALID_XYZ"] is None
+
+
+# ─────────────────────────────────────────────
+# Tests : yahoo.py (pool yfinance, fuite de descripteurs)
+# ─────────────────────────────────────────────
+class TestYahooPool:
+    def _df(self, closes):
+        import pandas as pd
+        from datetime import datetime, timezone
+
+        index = pd.date_range(end=datetime.now(timezone.utc), periods=len(closes), freq="1min", tz="UTC")
+
+        return pd.DataFrame({"Close": closes}, index=index)
+
+    def test_threads_are_reused_across_refreshes(self):
+        """Régression « Too many open files » : les refresh successifs réutilisent les mêmes threads (au plus MAX_WORKERS)"""
+        import threading
+        from api.services import yahoo
+
+        thread_names = set()
+
+        def fake_fetch(symbol, period, interval):
+            thread_names.add(threading.current_thread().name)
+
+            return self._df([1.0])
+
+        with patch("api.services.yahoo.fetch_history", side_effect=fake_fetch):
+            for _ in range(5):
+                yahoo.get_histories([f"T{i}" for i in range(50)], period="1d", interval="1m")
+
+        assert 1 <= len(thread_names) <= yahoo.MAX_WORKERS
+        assert all(name.startswith("yfinance") for name in thread_names)
+
+    def test_fetch_error_returns_empty_and_none_price(self):
+        """Une exception yfinance ne casse pas le refresh : DataFrame vide, prix None"""
+        from api.services import yahoo
+        from api.services.finnhub_ws import get_stock_prices
+
+        with patch("api.services.yahoo.fetch_history", side_effect=RuntimeError("boom")):
+            assert yahoo.get_history("AAPL", period="1d", interval="1m").empty
+            assert get_stock_prices(["AAPL"]) == {"AAPL": None}
+
+    def test_last_close_skips_trailing_nan(self):
+        from api.services.yahoo import last_close
+
+        assert last_close(self._df([250.0, 255.555, float("nan")])) == 255.56
+
+    def test_last_close_empty_is_none(self):
+        import pandas as pd
+        from api.services.yahoo import last_close
+
+        assert last_close(pd.DataFrame()) is None
+        assert last_close(self._df([float("nan")])) is None
+
+    def test_fetch_history_daily_index_has_no_timezone(self, real_fetch_history):
+        """Bougies journalières : dates sans fuseau comme yf.download ; intraday : fuseau conservé"""
+        import pandas as pd
+
+        index = pd.date_range("2026-11-02", periods=3, freq="D", tz="Europe/Berlin")
+        ticker = MagicMock()
+        ticker.history.side_effect = lambda **kwargs: pd.DataFrame({"Close": [1.0, 2.0, 3.0]}, index=index)
+
+        with patch("api.services.yahoo.yf.Ticker", return_value=ticker):
+            daily = real_fetch_history("RHM.DE", period="5d", interval="1d")
+            intraday = real_fetch_history("RHM.DE", period="1d", interval="1m")
+
+        assert daily.index.tz is None
+        assert str(daily.index[0].date()) == "2026-11-02"
+        assert intraday.index.tz is not None
 
 
 # ─────────────────────────────────────────────

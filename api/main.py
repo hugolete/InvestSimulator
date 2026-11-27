@@ -53,6 +53,14 @@ def refresh_stock_prices(symbols):
             print(f"Erreur cache percentages: {e}")
 
 
+def count_open_fds():
+    """Descripteurs de fichiers ouverts par le process (Linux uniquement, None ailleurs) : surveille les fuites."""
+    try:
+        return len(os.listdir("/proc/self/fd"))
+    except OSError:
+        return None
+
+
 def stock_price_loop():
     while True:
         with SessionLocal() as db:
@@ -63,7 +71,9 @@ def stock_price_loop():
 
         none_count = sum(1 for p in stock_price_cache.values() if p is None)
         ok_count = sum(1 for p in stock_price_cache.values() if p is not None)
-        print(f"[Stock Cache] ✅ {ok_count} prix OK | ❌ {none_count} None")
+        fd_count = count_open_fds()
+        fd_info = f" | fd={fd_count}" if fd_count is not None else ""
+        print(f"[Stock Cache] ✅ {ok_count} prix OK | ❌ {none_count} None{fd_info}")
 
         time.sleep(90)  # refresh toutes les 1 min 30
 
