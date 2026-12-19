@@ -963,6 +963,72 @@ class TestStockPriceSources:
 
 
 # ─────────────────────────────────────────────
+# Tests : reconnexion du WS Finnhub (backoff)
+# ─────────────────────────────────────────────
+class TestFinnhubReconnect:
+    def test_first_retry_waits_minimum(self):
+        from api.services.finnhub_ws import retry_delay, FIRST_RETRY_DELAY
+
+        assert retry_delay(None, 0) == FIRST_RETRY_DELAY
+
+    def test_delay_doubles_on_repeated_failures(self):
+        from api.services.finnhub_ws import retry_delay
+
+        assert retry_delay(5, 1) == 10
+        assert retry_delay(10, 1) == 20
+        assert retry_delay(20, 1) == 40
+
+    def test_delay_is_capped(self):
+        from api.services.finnhub_ws import retry_delay, MAX_RETRY_DELAY
+
+        assert retry_delay(MAX_RETRY_DELAY, 1) == MAX_RETRY_DELAY
+        assert retry_delay(200, 1) == MAX_RETRY_DELAY
+
+    def test_delay_resets_after_stable_connection(self):
+        from api.services.finnhub_ws import retry_delay, FIRST_RETRY_DELAY, MAX_RETRY_DELAY, STABLE_CONNECTION
+
+        assert retry_delay(MAX_RETRY_DELAY, STABLE_CONNECTION) == FIRST_RETRY_DELAY
+
+    def _run_loop(self, start_side_effect, attempts):
+        """Fait tourner restart_finnhub_ws pour `attempts` tentatives, renvoie les attentes demandées."""
+        import asyncio
+        from unittest.mock import AsyncMock
+        from api.services import finnhub_ws
+
+        class StopLoop(Exception):
+            pass
+
+        waits = []
+
+        async def fake_sleep(delay):
+            waits.append(delay)
+
+            if len(waits) >= attempts:
+                raise StopLoop()
+
+        with patch.object(finnhub_ws, "start_finnhub_ws", AsyncMock(side_effect=start_side_effect)), \
+             patch.object(finnhub_ws.asyncio, "sleep", fake_sleep):
+            try:
+                asyncio.run(finnhub_ws.restart_finnhub_ws())
+            except StopLoop:
+                pass
+
+        return waits
+
+    def test_loop_backs_off_on_repeated_errors(self):
+        """Régression : reconnexion toutes les 5s à l'infini -> HTTP 429 de Finnhub"""
+        waits = self._run_loop(Exception("HTTP 429"), attempts=8)
+
+        assert waits == [5, 10, 20, 40, 80, 160, 300, 300]
+
+    def test_loop_also_waits_when_server_closes_cleanly(self):
+        """Fermeture propre (start_finnhub_ws rend la main sans erreur) : on attend aussi, pas de boucle serrée"""
+        waits = self._run_loop(None, attempts=3)
+
+        assert waits == [5, 10, 20]
+
+
+# ─────────────────────────────────────────────
 # Tests : get_stock_history
 # ─────────────────────────────────────────────
 class TestGetStockHistory:

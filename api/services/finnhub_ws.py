@@ -31,6 +31,11 @@ STOCK_CACHE_MAX_AGE = 180
 # Durée de vie d'un prix yfinance direct : évite de redemander le même ticker à chaque appel
 DIRECT_PRICE_TTL = 60
 
+# Reconnexion du WS : 5s, 10s, 20s... jusqu'à 5 min ; repart à 5s si la connexion a tenu au moins 1 min
+FIRST_RETRY_DELAY = 5
+MAX_RETRY_DELAY = 300
+STABLE_CONNECTION = 60
+
 
 def is_fresh(timestamp, max_age):
     """Vrai si l'heure (time.monotonic) date de moins de max_age secondes."""
@@ -62,14 +67,30 @@ async def start_finnhub_ws():
                     price_times[symbol] = time.monotonic()
 
 
+def retry_delay(previous_delay, connected_for):
+    """Attente avant de se reconnecter : doublée à chaque échec (plafonnée), remise à zéro si la connexion a tenu."""
+    if previous_delay is None or connected_for >= STABLE_CONNECTION:
+        return FIRST_RETRY_DELAY
+
+    return min(previous_delay * 2, MAX_RETRY_DELAY)
+
+
 async def restart_finnhub_ws():
-    """Relance le WS en cas de déconnexion"""
+    """Relance le WS en cas de déconnexion, en espaçant les tentatives si elles échouent à la suite (évite le HTTP 429)"""
+    delay = None
+
     while True:
+        started = time.monotonic()
+
         try:
             await start_finnhub_ws()
+            error = "connexion fermée par le serveur"
         except Exception as e:
-            print(f"[Finnhub WS] Erreur : {e}, reconnexion dans 5s...")
-            await asyncio.sleep(5)
+            error = e
+
+        delay = retry_delay(delay, time.monotonic() - started)
+        print(f"[Finnhub WS] Erreur : {error}, reconnexion dans {delay}s...")
+        await asyncio.sleep(delay)
 
 
 def run_finnhub_ws():
