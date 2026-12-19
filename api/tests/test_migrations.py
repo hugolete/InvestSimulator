@@ -119,6 +119,24 @@ def test_migrate_fresh_install_no_backup(file_db, tmp_path, engine_for):
     assert get_db_revision(engine_for(file_db)) == get_head_revision()
 
 
+def test_migrate_refuses_unstamped_db_with_tables(file_db, tmp_path, capsys):
+    # Base créée avant Alembic : des tables, aucune révision -> refus clair, sans sauvegarde ni écriture
+    path = file_db.removeprefix("sqlite:///")
+
+    with sqlite3.connect(path) as conn:
+        conn.execute("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT)")
+
+    assert run_migrate(url=file_db) == 1
+    assert run_migrate(check_only=True, url=file_db) == 1
+    assert "non tamponnée" in capsys.readouterr().out
+    assert baks(tmp_path) == []
+
+    with sqlite3.connect(path) as conn:
+        tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+
+    assert tables == {"users"}
+
+
 def test_migrate_nothing_to_do_no_backup(file_db, tmp_path):
     command.upgrade(get_alembic_config(file_db), "head")
 

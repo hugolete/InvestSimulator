@@ -144,3 +144,47 @@ def test_invalid_rate_rejected(calls):
 
     with pytest.raises(fx.FxRateUnavailable):
         fx.get_usd_per_eur()
+
+
+def test_strict_historical_failure_never_returns_todays_rate(calls):
+    # Le rattrapage écrirait ce taux pour toujours : un taux du jour à la place d'un taux passé est interdit
+    calls["queue"] = [FakeResponse(1.12), requests.ConnectionError("down")]
+    fx.get_usd_per_eur()
+
+    with pytest.raises(fx.FxRateUnavailable):
+        fx.get_usd_per_eur(date(2024, 1, 2), strict=True)
+
+    assert date(2024, 1, 2) not in fx._historical
+
+
+def test_slow_fetch_does_not_block_cached_readers(monkeypatch):
+    """Le verrou ne couvre pas l'appel réseau : un Frankfurter lent ne bloque pas les autres appelants."""
+    import threading
+    import time
+
+    fx._latest["rate"] = 1.15
+    fx._latest["fetched_at"] = time.monotonic()
+    started = threading.Event()
+    release = threading.Event()
+
+    def slow_fetch(path):
+        started.set()
+        release.wait(5)
+
+        return 1.2
+
+    monkeypatch.setattr(fx, "_fetch", slow_fetch)
+    worker = threading.Thread(target=fx.get_usd_per_eur, args=(date(2024, 1, 2),))
+    worker.start()
+    started.wait(5)
+
+    begin = time.monotonic()
+    rate = fx.get_usd_per_eur()
+    elapsed = time.monotonic() - begin
+
+    release.set()
+    worker.join(5)
+
+    assert rate == 1.15
+    assert elapsed < 1.0
+    assert fx._historical[date(2024, 1, 2)] == 1.2

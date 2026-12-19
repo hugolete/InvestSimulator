@@ -6,7 +6,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from tax_format import (  # noqa: E402
     format_taxes_embed, format_settle_preview, format_settle_result, allocate_by_year, portfolio_tax_fields,
-    truncate, COLOR_OK, COLOR_OWED, COLOR_ERROR, FIELD_VALUE_MAX,
+    truncate, brussels_day, COLOR_OK, COLOR_OWED, COLOR_ERROR, FIELD_VALUE_MAX,
 )
 
 
@@ -262,3 +262,10 @@ def test_portfolio_fields_tolerate_missing_keys():
     fields = portfolio_tax_fields({"tax_regime": "BE"})
 
     assert len(fields) == 1 and "€0.00" in fields[0]["value"]
+
+
+def test_brussels_day_converts_utc_dates():
+    assert brussels_day("2026-12-31T23:30:00+00:00") == "2027-01-01"
+    assert brussels_day("2026-12-31T23:30:00") == "2027-01-01"  # ancien format sans fuseau = UTC
+    assert brussels_day("2026-06-15T10:00:00+00:00") == "2026-06-15"
+    assert brussels_day(None) == "?"

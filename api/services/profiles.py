@@ -2,6 +2,7 @@ import os
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from fastapi import HTTPException
+from api.db.db import begin_immediate
 from api.db.models import User, Asset, UserAsset, Trade, UserPosition, Order
 from api.services.prices import get_prix
 from api.services.taxes import delete_user_tax_data
@@ -71,6 +72,7 @@ def normalize_profile_name(name: str) -> str:
 
 def create_profile(name: str, db: Session):
     name = normalize_profile_name(name)
+    begin_immediate(db)  # lecture puis écriture : verrou d'écriture d'abord (voir db.begin_immediate)
 
     existing_user = db.query(User).filter(User.name == name).first()
     if existing_user:
@@ -99,6 +101,7 @@ def create_profile(name: str, db: Session):
 
 
 def edit_profile(user_id: int, new_name: str, db: Session):
+    begin_immediate(db)  # lecture puis écriture : verrou d'écriture d'abord (voir db.begin_immediate)
     user = db.query(User).filter(User.id == user_id).first()
     if not user:
         raise HTTPException(status_code=404, detail="Profil introuvable")
@@ -121,6 +124,7 @@ def edit_profile(user_id: int, new_name: str, db: Session):
 
 
 def delete_profile(user_id: int, db: Session):
+    begin_immediate(db)  # lecture puis écriture : verrou d'écriture d'abord (voir db.begin_immediate)
     user = db.query(User).filter(User.id == user_id).first()
     if not user:
         raise HTTPException(status_code=404, detail="Profil introuvable")

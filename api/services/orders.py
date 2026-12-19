@@ -1,5 +1,6 @@
 from datetime import datetime, UTC
 from fastapi import HTTPException
+from api.db.db import begin_immediate
 from api.db.models import Order, UserAsset
 from api.services.prices import get_prix
 from sqlalchemy.orm import Session
@@ -50,6 +51,8 @@ def set_protection(user, asset, order_type: str, percentage: float, quantity: fl
     else:
         trigger_price = current_price * (1 - abs_perc)
 
+    # lecture puis écriture : verrou d'écriture d'abord (voir db.begin_immediate)
+    begin_immediate(db)
     existing_order = db.query(Order).filter(
         Order.user_id == user.id,
         Order.asset_id == asset.id,
@@ -80,6 +83,7 @@ def set_protection(user, asset, order_type: str, percentage: float, quantity: fl
 
 def delete_order(user_id: int, order_id: int, db: Session):
     """Annule un ordre. 404 s'il n'existe pas ou appartient à un autre profil."""
+    begin_immediate(db)  # lecture puis écriture : verrou d'écriture d'abord (voir db.begin_immediate)
     order = db.query(Order).filter(Order.id == order_id, Order.user_id == user_id).first()
 
     if order is None:
@@ -140,6 +144,8 @@ def check_triggers(db: Session):
                 print(f"[Orders] {order_type} ignoré : plus de position (user {order.user_id}, asset {order.asset_id})")
 
             # Ordre terminé : on supprime aussi l'ordre opposé de la même position
+            # (lecture puis écriture : verrou d'écriture pris d'abord, voir db.begin_immediate)
+            begin_immediate(db)
             delete_orders_for_position(db, order.user_id, order.asset_id)
             db.commit()
             handled_positions.add(position_key)

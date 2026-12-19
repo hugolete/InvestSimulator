@@ -4,7 +4,7 @@ import sys
 
 from alembic import command
 from alembic.util.exc import CommandError
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, inspect
 from sqlalchemy.pool import NullPool
 
 from api.db.backup import backup_db, db_file_path
@@ -23,6 +23,24 @@ def _current_revision(url: str, db_exists: bool) -> str | None:
         return get_db_revision(engine)
     finally:
         engine.dispose()
+
+
+def _has_app_tables(url: str) -> bool:
+    """True si la base contient déjà des tables de l'appli (hors alembic_version)."""
+    engine = create_engine(url, poolclass=NullPool)
+
+    try:
+        return any(name != "alembic_version" for name in inspect(engine).get_table_names())
+    finally:
+        engine.dispose()
+
+
+UNSTAMPED_MESSAGE = (
+    "Base non tamponnée : elle contient déjà des tables mais aucune révision Alembic (créée avant les migrations).\n"
+    "La migrer recréerait des tables existantes. Vérifier à quelle révision son schéma correspond, puis la tamponner :\n"
+    "  alembic stamp <révision>   (ex. 0002 si elle a déjà les colonnes de 0002)\n"
+    "et relancer `python -m api.scripts.migrate`."
+)
 
 
 def _models_match(cfg) -> bool:
@@ -47,6 +65,11 @@ def run_migrate(check_only: bool = False, url: str | None = None) -> int:
 
     print(f"Révision de la base : {current}")
     print(f"Révision attendue (head) : {head}")
+
+    if db_exists and current is None and _has_app_tables(url):
+        print(UNSTAMPED_MESSAGE)
+
+        return 1
 
     if check_only:
         if current != head:

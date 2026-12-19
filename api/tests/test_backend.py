@@ -384,7 +384,7 @@ class TestSellAsset:
             asset_holding, currency_asset, currency_user, position
         ]
 
-        with patch("api.services.trade.get_prix", return_value=60000.0), patch("api.services.trade.record_sell"):
+        with patch("api.services.trade.get_prix", return_value=60000.0):
             from api.services.trade import sell_asset
             currency_amount, price = sell_asset(mock_user, mock_asset_btc, 0.5, "USD", "test", db)
 
@@ -1084,7 +1084,7 @@ class TestTradeEdgeCases:
             asset_holding, currency_asset, currency_user, position
         ]
 
-        with patch("api.services.trade.get_prix", return_value=60000.0), patch("api.services.trade.record_sell"):
+        with patch("api.services.trade.get_prix", return_value=60000.0):
             from api.services.trade import sell_asset
             sell_asset(mock_user, mock_asset_btc, 0.5, "USD", "test", db)
 
@@ -1110,7 +1110,7 @@ class TestTradeEdgeCases:
             asset_holding, currency_asset, currency_user, position
         ]
 
-        with patch("api.services.trade.get_prix", return_value=60000.0), patch("api.services.trade.record_sell"):
+        with patch("api.services.trade.get_prix", return_value=60000.0):
             from api.services.trade import sell_asset
             sell_asset(mock_user, mock_asset_btc, 0.5, "USD", "test", db)
 
@@ -1137,7 +1137,7 @@ class TestTradeEdgeCases:
             asset_holding, currency_asset, currency_user, position
         ]
 
-        with patch("api.services.trade.get_prix", return_value=180.0), patch("api.services.trade.record_sell"):
+        with patch("api.services.trade.get_prix", return_value=180.0):
             from api.services.trade import sell_asset
             currency_amount, price = sell_asset(mock_user, mock_asset_btc, round(held, 8), "USD", "test", db)
 
@@ -1681,6 +1681,7 @@ def api_set_order(client, user_id, order_type="STOP_LOSS", percentage=5, quantit
 class TestOrderValidationService:
     def _set(self, mock_user, mock_asset, percentage=5.0, quantity=0.5, held=1.0):
         db = MagicMock()
+        db.in_transaction.return_value = False  # session neuve : begin_immediate n'a rien à terminer (pas de commit)
         db.query.return_value.filter.return_value.first.return_value = None  # pas d'ordre existant
         with patch("api.services.orders.get_prix", return_value=60000.0), \
              patch("api.services.orders.get_held_quantity", return_value=held):
@@ -1827,6 +1828,7 @@ class TestProfileNameService:
         from fastapi import HTTPException
 
         db = MagicMock()
+        db.in_transaction.return_value = False  # session neuve : begin_immediate n'a rien à terminer (pas de commit)
         db.query.return_value.filter.return_value.first.side_effect = [None, None]  # pas de doublon, pas d'USD
 
         with pytest.raises(HTTPException) as exc:
@@ -1839,6 +1841,7 @@ class TestProfileNameService:
         from api.services.profiles import create_profile
 
         db = MagicMock()
+        db.in_transaction.return_value = False  # session neuve : begin_immediate n'a rien à terminer (pas de commit)
         usd = MagicMock()
         usd.id = 4
         db.query.return_value.filter.return_value.first.side_effect = [None, usd]
@@ -1856,6 +1859,7 @@ class TestProfileNameService:
         from sqlalchemy.exc import IntegrityError
 
         db = MagicMock()
+        db.in_transaction.return_value = False  # session neuve : begin_immediate n'a rien à terminer (pas de commit)
         usd = MagicMock()
         usd.id = 4
         db.query.return_value.filter.return_value.first.side_effect = [None, usd]
@@ -1871,6 +1875,7 @@ class TestProfileNameService:
         from fastapi import HTTPException
 
         db = MagicMock()
+        db.in_transaction.return_value = False  # session neuve : begin_immediate n'a rien à terminer (pas de commit)
         db.query.return_value.filter.return_value.first.side_effect = [mock_user, MagicMock()]  # user, puis un autre avec ce nom
 
         with pytest.raises(HTTPException) as exc:

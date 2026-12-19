@@ -28,6 +28,11 @@ def configure_sqlite_transactions(target_engine) -> None:
     d'écriture pris avant toute lecture), ouvrir la connexion avec
     `db.connection(execution_options={"immediate": True})` avant la première requête.
     Le comportement de toutes les autres requêtes reste celui d'un BEGIN classique.
+
+    ⚠️ Conséquence : une transaction démarre dès la première LECTURE. Deux transactions qui lisent
+    puis écrivent en même temps ne s'attendent plus : SQLite fait échouer la seconde tout de suite
+    ("database is locked"), car l'attendre créerait un interblocage. Tout chemin qui lit puis écrit
+    doit donc commencer par begin_immediate(db).
     """
     @event.listens_for(target_engine, "connect")
     def _on_connect(dbapi_connection, connection_record):
@@ -47,6 +52,19 @@ if engine.dialect.name == "sqlite":
     configure_sqlite_transactions(engine)
 
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+
+
+def begin_immediate(db) -> None:
+    """Ouvre une transaction BEGIN IMMEDIATE : le verrou d'écriture est pris avant la première lecture.
+
+    Un autre écrivain attend alors son tour (timeout de 10 s) au lieu d'échouer. Une transaction
+    déjà ouverte (lectures de la route) est d'abord terminée : BEGIN IMMEDIATE n'est possible
+    qu'en début de transaction. Les objets déjà chargés sont relus à leur prochain accès.
+    """
+    if db.in_transaction():
+        db.commit()
+
+    db.connection(execution_options={"immediate": True})
 
 # Fonction helper pour FastAPI
 def get_db():

@@ -66,7 +66,7 @@ def fake_fx_rate(request, monkeypatch):
 
         return
 
-    monkeypatch.setattr(fx, "get_usd_per_eur", lambda at=None: FAKE_USD_PER_EUR)
+    monkeypatch.setattr(fx, "get_usd_per_eur", lambda at=None, strict=False: FAKE_USD_PER_EUR)
 
     yield FAKE_USD_PER_EUR
 

@@ -31,7 +31,7 @@ def get_taxes(user_id: int, year: Optional[int] = None, db: Session = Depends(ge
 def get_tax_events(
     user_id: int,
     year: Optional[int] = None,
-    type: Optional[str] = None,
+    tax_type: Optional[str] = Query(None, alias="type"),  # ?type=... dans l'URL, sans masquer le builtin type
     asset: Optional[str] = None,
     limit: int = Query(50, ge=1, le=500),
     offset: int = Query(0, ge=0),
@@ -39,7 +39,7 @@ def get_tax_events(
 ):
     taxes.get_user_or_404(db, user_id)
 
-    return taxes.list_events(db, user_id, year, type, asset, limit, offset)
+    return taxes.list_events(db, user_id, year, tax_type, asset, limit, offset)
 
 
 @router.get("/api/profiles/{user_id}/taxes/disposals")

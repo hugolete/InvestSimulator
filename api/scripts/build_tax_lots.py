@@ -23,11 +23,18 @@ from sqlalchemy.orm import Session
 from api.db.models import Asset, TaxLot, TaxLotDisposal, Trade, User
 from api.services import fx
 from api.services.tax_lots import (
-    MissingTaxLotError, get_or_create_tax_year, has_lots, record_buy, record_sell, recompute_tax_year,
+    MissingTaxLotError, get_or_create_tax_year, has_lots, lot_holding_gaps, record_buy, record_sell,
+    recompute_tax_year,
 )
 from api.services.tax_math import round_half_up, tob_eur_cents
 from api.services.tax_rules_be import CGT_START, STEP_UP_DATE, cgt_rules_for
-from api.services.taxes import tob_category_for
+from api.services.taxes import tax_date_of, tax_year_of, tob_category_for
+
+
+def strict_historical_rate(at):
+    """Taux historique exact, sinon FxRateUnavailable : jamais le taux du jour à la place (il serait
+    écrit pour toujours dans trades.usd_per_eur et dans le coût des lots)."""
+    return fx.get_usd_per_eur(at=at, strict=True)
 
 
 def default_price_func(asset) -> float | None:
@@ -59,7 +66,7 @@ def _would_have_paid(db: Session, user_id: int, year: int) -> dict:
     )
 
     for trade, asset in trades:
-        if trade.timestamp.year != year or not has_lots(asset) or trade.usd_per_eur is None:
+        if tax_year_of(trade.timestamp) != year or not has_lots(asset) or trade.usd_per_eur is None:
             continue
 
         category = tob_category_for(asset)
@@ -103,7 +110,7 @@ def _replay_user(db: Session, user: User, fx_func, price_func, price_cache: dict
         if asset is None or not has_lots(asset):
             continue
 
-        trade_day = trade.timestamp.date()
+        trade_day = tax_date_of(trade.timestamp)
 
         if trade.usd_per_eur is None:
             trade.usd_per_eur = fx_func(at=trade_day)
@@ -120,7 +127,8 @@ def _replay_user(db: Session, user: User, fx_func, price_func, price_cache: dict
             record_buy(db, user, asset, trade, rate, step_up_unit_eur=step_up)
             stats["lots_created"] += 1
         elif trade.side == "SELL" and trade.id not in sold_trade_ids:
-            disposals = record_sell(db, user, asset, trade, rate, taxed=False)
+            # strict : un historique incomplet est signalé (profil en erreur) au lieu d'être ignoré
+            disposals = record_sell(db, user, asset, trade, rate, taxed=False, strict=True)
             stats["disposals_created"] += len(disposals)
 
     return stats
@@ -151,9 +159,9 @@ def build_tax_lots(db: Session, user_id: int | None = None, dry_run: bool = Fals
     `fx_func(at=date)` et `price_func(asset)` sont injectables ; `backup_func` est appelé avant
     toute écriture (hors dry-run) : le script en ligne de commande lui passe api.db.backup.backup_db.
     """
-    fx_func = fx_func or fx.get_usd_per_eur
+    fx_func = fx_func or strict_historical_rate
     price_func = price_func or default_price_func
-    report = {"dry_run": dry_run, "users": {}, "warnings": [], "errors": [], "backup": None}
+    report = {"dry_run": dry_run, "users": {}, "warnings": [], "errors": [], "gaps": [], "backup": None}
 
     if not dry_run and backup_func is not None:
         report["backup"] = str(backup_func())
@@ -176,9 +184,24 @@ def build_tax_lots(db: Session, user_id: int | None = None, dry_run: bool = Fals
             stats["would_have_paid_2026"] = _would_have_paid(db, user.id, CGT_START.year)
             savepoint.commit()
             report["users"][user.id] = stats
-        except MissingTaxLotError as exc:
+        except (MissingTaxLotError, fx.FxRateUnavailable) as exc:
             savepoint.rollback()
             report["errors"].append(f"profil {user.id} ({user.name}) : {exc}")
+
+    # Rapprochement lots / avoirs : des lots qui couvrent moins que l'avoir bloqueraient une vente taxée
+    db.flush()
+
+    for gap in lot_holding_gaps(db, user_id):
+        report["gaps"].append(gap)
+        line = (
+            f"profil {gap['user_id']} {gap['symbol']} : lots {gap['lots_qty']:.10g}, "
+            f"détenu {gap['held_qty']:.10g} (écart {gap['gap']:+.10g})"
+        )
+
+        if gap["gap"] < 0:
+            report["errors"].append(f"{line} : lots insuffisants, une vente taxée serait refusée")
+        else:
+            report["warnings"].append(f"{line} : lots en trop (sans effet sur les ventes)")
 
     if dry_run:
         db.rollback()

@@ -42,43 +42,55 @@ def _fetch(path: str) -> float:
     return rate
 
 
-def get_usd_per_eur(at: date | None = None) -> float:
-    """Nombre d'USD pour 1 EUR : taux du jour (cache 1 h) ou taux historique (cache permanent)."""
-    with _lock:
-        if at is not None:
+def get_usd_per_eur(at: date | None = None, strict: bool = False) -> float:
+    """Nombre d'USD pour 1 EUR : taux du jour (cache 1 h) ou taux historique (cache permanent).
+
+    `strict` (taux historique seulement) : lève FxRateUnavailable au lieu de se rabattre sur le
+    taux du jour, qui serait faux pour une date passée (le rattrapage l'écrirait pour toujours).
+    Le verrou ne protège que les caches : l'appel réseau se fait hors verrou, pour qu'un
+    Frankfurter lent ne bloque pas tous les appelants.
+    """
+    if at is not None:
+        with _lock:
             if at in _historical:
                 return _historical[at]
 
-            try:
-                rate = _fetch(at.isoformat())
-            except Exception as exc:
-                logger.warning("Taux EUR/USD du %s indisponible : %s", at, exc)
+            fallback = _latest["rate"]
 
-                if _latest["rate"] is not None:
-                    return _latest["rate"]
+        try:
+            rate = _fetch(at.isoformat())
+        except Exception as exc:
+            logger.warning("Taux EUR/USD du %s indisponible : %s", at, exc)
 
-                raise FxRateUnavailable(f"Taux EUR/USD du {at} indisponible et aucun taux connu") from exc
+            if fallback is not None and not strict:
+                return fallback
 
+            raise FxRateUnavailable(f"Taux EUR/USD du {at} indisponible" + ("" if strict else " et aucun taux connu")) from exc
+
+        with _lock:
             _historical[at] = rate
 
-            return rate
+        return rate
 
-        now = time.monotonic()
+    now = time.monotonic()
 
+    with _lock:
         if _latest["rate"] is not None and now - _latest["fetched_at"] < LATEST_TTL_SECONDS:
             return _latest["rate"]
 
-        try:
-            rate = _fetch("latest")
-        except Exception as exc:
-            logger.warning("Taux EUR/USD indisponible : %s", exc)
+    try:
+        rate = _fetch("latest")
+    except Exception as exc:
+        logger.warning("Taux EUR/USD indisponible : %s", exc)
 
+        with _lock:
             if _latest["rate"] is not None:
                 return _latest["rate"]
 
-            raise FxRateUnavailable("Taux EUR/USD indisponible et aucun taux connu") from exc
+        raise FxRateUnavailable("Taux EUR/USD indisponible et aucun taux connu") from exc
 
+    with _lock:
         _latest["rate"] = rate
         _latest["fetched_at"] = now
 
-        return rate
+    return rate

@@ -3,8 +3,12 @@
 Fonctions pures, sans import de discord : elles renvoient des dicts
 {title, description, fields[{name, value, inline}], color} que bot.py transforme en discord.Embed.
 """
+from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
 
-COLOR_OK = 0x57F287       # vert : rien à payer
+BRUSSELS = ZoneInfo("Europe/Brussels")
+
+COLOR_OK = 0x57F287      # vert : rien à payer
 COLOR_OWED = 0xE67E22     # orange : des taxes à payer
 COLOR_ERROR = 0xED4245    # rouge : règlement refusé
 COLOR_PREVIEW = 0x5865F2  # bleu : aperçu de règlement
@@ -14,6 +18,22 @@ FIELD_NAME_MAX = 256
 TOP_ASSETS = 5
 MAX_YEARS_LINES = 10
 MAX_TYPES_LINES = 12
+
+
+def brussels_day(iso) -> str:
+    """Jour à Bruxelles (AAAA-MM-JJ) d'une date ISO de l'API (UTC) ; '?' si absente."""
+    if not iso:
+        return "?"
+
+    try:
+        moment = datetime.fromisoformat(str(iso))
+    except ValueError:
+        return str(iso)[:10]
+
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+
+    return moment.astimezone(BRUSSELS).date().isoformat()
 
 
 def truncate(text, limit=FIELD_VALUE_MAX) -> str:
@@ -181,7 +201,7 @@ def last_settlement_text(settlements) -> str | None:
         return None
 
     s = settlements[0]
-    when = str(s.get("created_at") or "")[:10] or "?"
+    when = brussels_day(s.get("created_at"))
     amount = to_float(s.get("amount_eur"))
     verb = "Paid" if amount >= 0 else "Received"
 

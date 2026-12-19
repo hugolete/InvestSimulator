@@ -6,12 +6,15 @@ des entiers en centimes. Les fonctions d'écriture n'appellent pas db.commit() :
 (buy_asset / sell_asset) commit le trade et ses lignes de taxes en une seule transaction.
 """
 import json
-from datetime import datetime, timezone
+import logging
+from datetime import date, datetime, timezone
+from zoneinfo import ZoneInfo
 
 from fastapi import HTTPException
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
+from api.db.db import begin_immediate
 from api.db.models import (
     Asset, TaxEvent, TaxGuard, TaxLot, TaxLotDisposal, TaxYear, Trade, User, UserAsset, TAX_EVENT_TYPES,
 )
@@ -19,11 +22,30 @@ from api.services import fx
 from api.services.tax_math import cents_to_eur, round_half_up, tob_eur_cents
 from api.services.tax_rules_be import tob_rule
 
+logger = logging.getLogger(__name__)
 
 TAX_REGIME_BE = "BE"
 
 # Types d'actifs sans TOB (pas de bourse reconnue / pas de titre)
 NO_TOB_TYPES = ("crypto", "currency", "fiat")
+
+# L'année fiscale belge suit l'heure de Bruxelles, pas l'heure UTC stockée en base
+TAX_TIMEZONE = ZoneInfo("Europe/Brussels")
+
+
+def tax_date_of(dt: datetime | None = None) -> date:
+    """Date à Bruxelles d'un instant (naïf = UTC, comme en base) ; maintenant si None."""
+    if dt is None:
+        dt = datetime.now(timezone.utc)
+    elif dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+
+    return dt.astimezone(TAX_TIMEZONE).date()
+
+
+def tax_year_of(dt: datetime | None = None) -> int:
+    """Année fiscale d'un instant : un trade du 1er janvier à 00:30 à Bruxelles compte pour la nouvelle année."""
+    return tax_date_of(dt).year
 
 
 def is_taxed(user) -> bool:
@@ -38,11 +60,33 @@ def tob_category_for(asset) -> str:
     return "none" if asset.type in NO_TOB_TYPES else "stock"
 
 
-def get_rate_or_503() -> float:
-    """Taux USD par EUR ; une panne totale du taux (aucun taux connu) refuse l'opération taxée."""
+def last_stored_rate(db: Session) -> float | None:
+    """Dernier taux EUR/USD enregistré sur un trade (survit à un redémarrage, contrairement au cache de fx)."""
+    row = (
+        db.query(Trade.usd_per_eur)
+        .filter(Trade.usd_per_eur.isnot(None), Trade.usd_per_eur > 0)
+        .order_by(Trade.id.desc())
+        .first()
+    )
+
+    return row[0] if row is not None else None
+
+
+def get_rate_or_503(db: Session | None = None) -> float:
+    """Taux USD par EUR. Si Frankfurter est injoignable et qu'aucun taux n'est en mémoire (backend
+    redémarré pendant la panne), repli sur le dernier taux enregistré en base quand `db` est fourni :
+    sans ça, plus aucun trade ni stop-loss ne passerait. 503 seulement si la base n'en a aucun.
+    """
     try:
         return fx.get_usd_per_eur()
     except fx.FxRateUnavailable as e:
+        stored = last_stored_rate(db) if db is not None else None
+
+        if stored is not None:
+            logger.warning("Taux EUR/USD indisponible (%s) : repli sur le dernier taux enregistré %s", e, stored)
+
+            return stored
+
         raise HTTPException(status_code=503, detail=f"Taux EUR/USD indisponible, trade refusé : {e}")
 
 
@@ -93,7 +137,7 @@ def book_tob(db: Session, user, asset, trade, gross_usd: float, usd_per_eur: flo
     if eur_cents == 0:
         return None
 
-    year = (trade.timestamp or datetime.now(timezone.utc)).year
+    year = tax_year_of(trade.timestamp)
     event = book_event(
         db, user.id, "TOB", eur_cents, usd_per_eur, year,
         trade_id=trade.id, asset_id=asset.id, base_usd=gross_usd, rate=rule["rate"],
@@ -177,7 +221,14 @@ def get_user_or_404(db: Session, user_id: int):
 
 
 def _iso(dt) -> str | None:
-    return dt.isoformat() if dt is not None else None
+    """ISO 8601 avec fuseau : la base stocke de l'UTC sans fuseau, que le navigateur lirait comme de l'heure locale."""
+    if dt is None:
+        return None
+
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+
+    return dt.isoformat()
 
 
 def _per_year_rows(db: Session, user_id: int) -> dict:
@@ -243,12 +294,15 @@ def get_tax_summary(db: Session, user_id: int, year: int | None = None) -> dict:
     rate = usd_per_eur_or_none()
     cash = _cash_usd(db, user_id)
     outstanding = totals["outstanding_eur"]
-    outstanding_usd = round(outstanding * rate, 2) if rate is not None else None
+    # Même arrondi que settle_taxes (demi supérieur, en centimes) : sinon, pile sur un demi-centime,
+    # le bouton serait actif et le serveur refuserait le paiement
+    outstanding_usd_cents = round_half_up(outstanding * rate) if rate is not None else None
+    outstanding_usd = cents_to_eur(outstanding_usd_cents) if outstanding_usd_cents is not None else None
 
     if outstanding <= 0:
         can_settle = True
     else:
-        can_settle = outstanding_usd is not None and round(cash, 2) >= outstanding_usd
+        can_settle = outstanding_usd_cents is not None and round_half_up(cash) >= outstanding_usd_cents
 
     by_year = []
 
@@ -391,14 +445,16 @@ def set_tax_regime(db: Session, user, regime) -> dict:
     if regime is not None and regime != TAX_REGIME_BE:
         raise HTTPException(status_code=400, detail=f"Régime fiscal inconnu : {regime!r} (attendu \"BE\" ou null)")
 
+    rate = usd_per_eur_or_none()  # appel réseau avant de prendre le verrou
+    begin_immediate(db)  # lecture puis écriture : verrou d'écriture d'abord (voir db.begin_immediate)
+
     if user.tax_regime == regime:
         return {"tax_regime": regime, "changed": False}
 
     previous = user.tax_regime
-    rate = usd_per_eur_or_none()
     user.tax_regime = regime
     event = book_event(
-        db, user.id, "REGIME_CHANGE", 0, rate or 1.0, datetime.now(timezone.utc).year,
+        db, user.id, "REGIME_CHANGE", 0, rate or 1.0, tax_year_of(),
         details={"from": previous, "to": regime},
     )
     event.usd_per_eur = rate
@@ -455,10 +511,11 @@ def settle_taxes(db: Session, user, expected_outstanding_eur: float, amount_eur,
     if not request_id:
         raise HTTPException(status_code=400, detail="request_id obligatoire")
 
-    # Termine toute transaction déjà ouverte (lecture du profil par la route) : un BEGIN IMMEDIATE
-    # n'est possible qu'en début de transaction
-    db.commit()
-    db.connection(execution_options={"immediate": True})
+    # Taux récupéré AVANT de prendre le verrou d'écriture : l'appel réseau (jusqu'à 5 s) ne bloque
+    # pas les autres écrivains. Pas de repli sur un taux en base ici : un règlement peut attendre.
+    # L'absence de taux n'est signalée qu'après les contrôles (un rejeu idempotent passe sans taux).
+    rate = usd_per_eur_or_none()
+    begin_immediate(db)
 
     try:
         get_user_or_404(db, user_id)
@@ -499,14 +556,17 @@ def settle_taxes(db: Session, user, expected_outstanding_eur: float, amount_eur,
                     detail=f"Montant supérieur au solde ({cents_to_eur(abs(outstanding)):.2f} EUR)",
                 )
 
-        rate = get_rate_or_503()
+        if rate is None:
+            raise HTTPException(status_code=503, detail="Taux EUR/USD indisponible, règlement refusé : réessayer plus tard")
+
         usd_cents = round_half_up(amount_cents / 100 * rate)
         cash_row = (
             db.query(UserAsset).filter(UserAsset.user_id == user_id, UserAsset.asset_id == USD_ASSET_ID).first()
         )
-        cash_before = round(cash_row.quantity or 0.0, 2) if cash_row is not None else 0.0
+        cash_before_cents = round_half_up(cash_row.quantity or 0.0) if cash_row is not None else 0
+        cash_before = cents_to_eur(cash_before_cents)
 
-        if paying and cents_to_eur(usd_cents) > cash_before:
+        if paying and usd_cents > cash_before_cents:
             raise HTTPException(
                 status_code=400,
                 detail=f"insufficient cash: ${cents_to_eur(usd_cents):.2f} needed, ${cash_before:.2f} available",

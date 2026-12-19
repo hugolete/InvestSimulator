@@ -3,11 +3,12 @@ from datetime import datetime
 from fastapi import HTTPException
 import requests
 from sqlalchemy.orm import Session
+from api.db.db import begin_immediate
 from api.db.models import Trade, UserAsset, Asset, UserPosition
 from api.services.prices import get_prix
 from api.services.tax_lots import QUANTITY_EPSILON, add_tob_to_year, book_cgt_ytd, record_buy, record_sell
 from api.services.tax_math import round_half_up
-from api.services.taxes import is_taxed, book_tob, get_rate_or_503
+from api.services.taxes import is_taxed, book_tob, get_rate_or_503, tax_year_of
 
 # QUANTITY_EPSILON (tolérance sur les quantités détenues : /positions arrondit à 8 décimales,
 # écart jusqu'à 5e-9, et le bouton "Max" du front ou un bot renvoie cette valeur arrondie)
@@ -28,19 +29,41 @@ def ensure_positive_amount(value, label: str):
 def book_tob_counter(db: Session, user, trade, tob) -> None:
     """Reporte la TOB qui vient d'être inscrite ((eur, usd) ou None) dans le compteur annuel."""
     if tob:
-        add_tob_to_year(db, user.id, (trade.timestamp or datetime.now()).year, round_half_up(tob[0]))
+        add_tob_to_year(db, user.id, tax_year_of(trade.timestamp), round_half_up(tob[0]))
+
+
+def usd_per_currency_unit(symbol: str, usd_per_eur: float) -> float:
+    """Valeur en USD d'une unité de la monnaie du trade. Les prix des actifs sont en USD : un montant
+    en EUR doit être converti, sinon la quantité, la TOB et le coût du lot seraient faux."""
+    if symbol == "USD":
+        return 1.0
+
+    if symbol == "EUR":
+        return usd_per_eur
+
+    raise HTTPException(status_code=400, detail=f"Monnaie non supportée pour un trade : {symbol} (USD ou EUR)")
 
 
 def buy_asset(user,asset,amount_fiat:float,currency:str,comment:str,db:Session):
     ensure_positive_amount(amount_fiat, "Montant d'achat")
 
+    # Taux EUR/USD récupéré AVANT toute requête (appel réseau : aucun verrou tenu pendant l'attente) ;
+    # pour tous les profils, car les lots FIFO sont tenus même pour un profil non taxé
+    usd_per_eur = get_rate_or_503(db)
+
+    # Verrou d'écriture pris avant la première lecture : un trade concurrent attend au lieu d'échouer
+    begin_immediate(db)
+
     # vérifier que l’utilisateur possède assez de fonds
-    currency = db.query(Asset).filter(Asset.symbol == currency.upper()).first()
+    currency_symbol = currency.upper()
+    currency = db.query(Asset).filter(Asset.symbol == currency_symbol).first()
     print(asset)
     print(user)
 
     if currency is None:
         raise HTTPException(status_code=400, detail="Monnaie inexistante")
+
+    usd_per_unit = usd_per_currency_unit(currency_symbol, usd_per_eur)
 
     currency_user = db.query(UserAsset).filter(UserAsset.user_id == user.id,UserAsset.asset_id == currency.id).first()
 
@@ -53,9 +76,6 @@ def buy_asset(user,asset,amount_fiat:float,currency:str,comment:str,db:Session):
     if user is None or asset is None:
         raise HTTPException(status_code=400, detail="Utilisateur ou asset inexistant")
 
-    # Taux EUR/USD récupéré AVANT d'ouvrir la transaction (appel réseau) ; pour tous les profils,
-    # car les lots FIFO sont tenus même pour un profil non taxé
-    usd_per_eur = get_rate_or_503()
     db.info["tob"] = None
     db.info["cgt"] = 0.0
 
@@ -65,7 +85,9 @@ def buy_asset(user,asset,amount_fiat:float,currency:str,comment:str,db:Session):
         if price is None:
             raise HTTPException(status_code=404, detail=f"Impossible de récupérer le prix pour {asset.symbol}")
 
-        asset_amount = amount_fiat / price
+        # montant converti en USD (prix des actifs en USD) ; la monnaie du profil est débitée de amount_fiat
+        amount_usd = amount_fiat * usd_per_unit
+        asset_amount = amount_usd / price
 
         trade = Trade(
             user_id=user.id,
@@ -98,7 +120,7 @@ def buy_asset(user,asset,amount_fiat:float,currency:str,comment:str,db:Session):
         if pos:
             # On calcule le nouveau coût total : (Ancien Qté * Ancien PMP) + Nouveau Cash investi
             current_total_cost = pos.quantity * pos.pmp
-            new_total_cost = current_total_cost + amount_fiat
+            new_total_cost = current_total_cost + amount_usd
             pos.quantity += asset_amount
             pos.pmp = new_total_cost / pos.quantity  # Nouveau PMP
             pos.total_cost = new_total_cost
@@ -110,7 +132,7 @@ def buy_asset(user,asset,amount_fiat:float,currency:str,comment:str,db:Session):
                 asset_id=asset.id,
                 quantity=asset_amount,
                 pmp=price,  # Le PMP initial est le prix d'achat
-                total_cost=amount_fiat,
+                total_cost=amount_usd,
                 last_updated=datetime.now()
             )
             db.add(new_pos)
@@ -120,7 +142,7 @@ def buy_asset(user,asset,amount_fiat:float,currency:str,comment:str,db:Session):
 
         # TOB inscrite au registre dans la même transaction que le trade (la trésorerie n'est pas touchée)
         db.flush()  # attribue trade.id
-        tob = book_tob(db, user, asset, trade, amount_fiat, usd_per_eur)
+        tob = book_tob(db, user, asset, trade, amount_usd, usd_per_eur)
         db.info["tob"] = tob
         book_tob_counter(db, user, trade, tob)
 
@@ -141,6 +163,14 @@ def buy_asset(user,asset,amount_fiat:float,currency:str,comment:str,db:Session):
 def sell_asset(user,asset,amount_asset:float,currency:str,comment:str,db:Session):
     ensure_positive_amount(amount_asset, "Quantité à vendre")
 
+    # Taux EUR/USD récupéré AVANT toute requête (appel réseau : aucun verrou tenu pendant l'attente) ;
+    # pour tous les profils, car les lots FIFO sont tenus même pour un profil non taxé
+    usd_per_eur = get_rate_or_503(db)
+
+    # Verrou d'écriture pris avant la première lecture : un trade concurrent (watcher des stop-loss,
+    # bot, front) attend au lieu d'échouer
+    begin_immediate(db)
+
     # vérifier que l’utilisateur possède assez de l'asset qu'il veut vendre
     if user is None or asset is None:
         raise HTTPException(status_code=400, detail="Utilisateur ou asset inexistant")
@@ -158,7 +188,8 @@ def sell_asset(user,asset,amount_asset:float,currency:str,comment:str,db:Session
         raise HTTPException(status_code=400, detail="Cet utilisateur ne possède pas l'asset a vendre")
 
     # récup monnaie voulue par l'user
-    currency = db.query(Asset).filter(Asset.symbol == currency.upper()).first()
+    currency_symbol = currency.upper()
+    currency = db.query(Asset).filter(Asset.symbol == currency_symbol).first()
 
     if currency is None:
         raise HTTPException(status_code=400, detail="Monnaie inexistante")
@@ -168,9 +199,7 @@ def sell_asset(user,asset,amount_asset:float,currency:str,comment:str,db:Session
     if currency_user is None:
         raise HTTPException(status_code=400, detail="Monnaie inexistante")
 
-    # Taux EUR/USD récupéré AVANT d'ouvrir la transaction (appel réseau) ; pour tous les profils,
-    # car les lots FIFO sont tenus même pour un profil non taxé
-    usd_per_eur = get_rate_or_503()
+    usd_per_unit = usd_per_currency_unit(currency_symbol, usd_per_eur)
     db.info["tob"] = None
     db.info["cgt"] = 0.0
 
@@ -180,7 +209,9 @@ def sell_asset(user,asset,amount_asset:float,currency:str,comment:str,db:Session
         if price is None:
             raise HTTPException(status_code=404, detail=f"Impossible de récupérer le prix pour {asset.symbol}")
 
-        currency_amount = amount_asset * price
+        # produit en USD (base de la TOB), puis converti dans la monnaie créditée au profil
+        proceeds_usd = amount_asset * price
+        currency_amount = proceeds_usd / usd_per_unit
 
         trade = Trade(
             user_id=user.id,
@@ -214,7 +245,7 @@ def sell_asset(user,asset,amount_asset:float,currency:str,comment:str,db:Session
 
         # TOB inscrite au registre dans la même transaction que le trade (la trésorerie n'est pas touchée)
         db.flush()  # attribue trade.id
-        tob = book_tob(db, user, asset, trade, currency_amount, usd_per_eur)
+        tob = book_tob(db, user, asset, trade, proceeds_usd, usd_per_eur)
         db.info["tob"] = tob
         book_tob_counter(db, user, trade, tob)
 

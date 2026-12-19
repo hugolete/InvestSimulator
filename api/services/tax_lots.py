@@ -12,17 +12,27 @@ Principes :
 import logging
 from datetime import date, datetime, timezone
 
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 
-from api.db.models import TaxLot, TaxLotDisposal, TaxYear
+from api.db.models import Asset, TaxLot, TaxLotDisposal, TaxYear, UserAsset
 from api.services.tax_math import round_half_up
 from api.services.tax_rules_be import CGT_START, HISTORICAL_PRICE_OPTION_UNTIL, cgt_rules_for
-from api.services.taxes import book_event, is_taxed, sum_events
+from api.services.taxes import book_event, is_taxed, sum_events, tax_date_of, tax_year_of
 
 logger = logging.getLogger(__name__)
 
 # Tolérance sur les quantités (identique à trade.QUANTITY_EPSILON, qui la réexporte)
 QUANTITY_EPSILON = 1e-8
+
+# Tolérance relative : l'erreur des flottants grandit avec la quantité (1e-8 absolu ne suffit plus
+# au-delà de ~1e8 unités) ; 1e-12 relatif reste très loin de toute quantité réelle
+RELATIVE_EPSILON = 1e-12
+
+
+def quantity_tolerance(qty: float) -> float:
+    """Écart de quantité négligeable pour une quantité donnée."""
+    return max(QUANTITY_EPSILON, abs(qty) * RELATIVE_EPSILON)
 
 # Actifs sans lot : les monnaies ne sont pas des plus-values (le catalogue contient aussi du crypto, lui taxé)
 NO_LOT_TYPES = ("currency", "fiat")
@@ -242,12 +252,15 @@ def _disposal_amounts(lot: TaxLot, take: float, price: float, usd_per_eur: float
     return proceeds, basis, proceeds - basis
 
 
-def record_sell(db: Session, user, asset, trade, usd_per_eur: float, taxed: bool | None = None) -> list[TaxLotDisposal]:
+def record_sell(db: Session, user, asset, trade, usd_per_eur: float, taxed: bool | None = None,
+                strict: bool | None = None) -> list[TaxLotDisposal]:
     """Consomme les plus anciens lots (FIFO) et écrit une cession par lot touché.
 
     `taxed` : par défaut, le régime du profil à l'instant de la vente ; le rattrapage passe False.
     Les compteurs annuels ne sont mis à jour que pour une cession taxée.
-    Lève MissingTaxLotError s'il n'y a pas de lot à consommer.
+    `strict` (par défaut = taxed) : lots insuffisants -> MissingTaxLotError. Un profil non taxé n'est
+    jamais bloqué par la comptabilité fiscale : la partie sans lot est seulement journalisée.
+    Le rattrapage passe strict=True pour signaler un historique incomplet.
     """
     if not has_lots(asset):
         return []
@@ -257,8 +270,12 @@ def record_sell(db: Session, user, asset, trade, usd_per_eur: float, taxed: bool
     if taxed is None:
         taxed = is_taxed(user)
 
+    if strict is None:
+        strict = taxed
+
     sold_at = _trade_datetime(trade)
-    year = sold_at.year
+    year = tax_year_of(sold_at)
+    tolerance = quantity_tolerance(trade.quantity)
     lots = (
         db.query(TaxLot)
         .filter(TaxLot.user_id == user.id, TaxLot.asset_id == asset.id, TaxLot.qty_remaining > QUANTITY_EPSILON)
@@ -269,11 +286,11 @@ def record_sell(db: Session, user, asset, trade, usd_per_eur: float, taxed: bool
     disposals = []
 
     for lot in lots:
-        if needed <= QUANTITY_EPSILON:
+        if needed <= tolerance:
             break
 
         take = min(lot.qty_remaining, needed)
-        proceeds, cost, gain = _disposal_amounts(lot, take, trade.price, usd_per_eur, sold_at.date())
+        proceeds, cost, gain = _disposal_amounts(lot, take, trade.price, usd_per_eur, tax_date_of(sold_at))
         disposal = TaxLotDisposal(
             user_id=user.id,
             sell_trade_id=trade.id,
@@ -293,14 +310,19 @@ def record_sell(db: Session, user, asset, trade, usd_per_eur: float, taxed: bool
         needed -= take
 
         # Reliquat négligeable (arrondi du bouton Max) : le lot est clos
-        if lot.qty_remaining < QUANTITY_EPSILON:
+        if lot.qty_remaining < quantity_tolerance(lot.qty_initial):
             lot.qty_remaining = 0.0
 
-    if needed > QUANTITY_EPSILON:
-        raise MissingTaxLotError(
+    if needed > tolerance:
+        message = (
             f"Aucun lot à consommer pour vendre {needed:g} {asset.symbol} (profil {user.id}) : "
             "lancer d'abord api.scripts.build_tax_lots"
         )
+
+        if strict:
+            raise MissingTaxLotError(message)
+
+        logger.warning("%s (profil non taxé : vente acceptée)", message)
 
     db.flush()
 
@@ -324,7 +346,7 @@ def book_cgt_ytd(db: Session, user, trade, usd_per_eur: float) -> float:
     dû = 10 % x max(0, net - exonération totale) ; l'écart avec ce qui est déjà inscrit devient une
     ligne CGT (+) ou CGT_ADJ (-) au registre. La trésorerie ne bouge pas.
     """
-    year = _trade_datetime(trade).year
+    year = tax_year_of(_trade_datetime(trade))
     row = get_or_create_tax_year(db, user.id, year)
     due = _due_cents(row)
     delta = due - row.cgt_booked_eur_cents
@@ -348,3 +370,52 @@ def book_cgt_ytd(db: Session, user, trade, usd_per_eur: float) -> float:
     db.flush()
 
     return delta / 100
+
+
+# ---------------------------------------------------------------------------
+# Rapprochement lots / avoirs
+# ---------------------------------------------------------------------------
+
+def lot_holding_gaps(db: Session, user_id: int | None = None) -> list[dict]:
+    """Écarts entre Σ qty_remaining des lots et user_assets.quantity, par (profil, actif).
+
+    gap < 0 : les lots couvrent MOINS que ce qui est détenu ; une vente taxée de la totalité
+    serait refusée (MissingTaxLotError). gap > 0 : lots en trop (sans effet sur les ventes).
+    Les monnaies (sans lot) sont ignorées.
+    """
+    lots_query = (
+        db.query(TaxLot.user_id, TaxLot.asset_id, func.sum(TaxLot.qty_remaining))
+        .group_by(TaxLot.user_id, TaxLot.asset_id)
+    )
+    held_query = db.query(UserAsset.user_id, UserAsset.asset_id, UserAsset.quantity)
+
+    if user_id is not None:
+        lots_query = lots_query.filter(TaxLot.user_id == user_id)
+        held_query = held_query.filter(UserAsset.user_id == user_id)
+
+    lots = {(uid, aid): qty or 0.0 for uid, aid, qty in lots_query.all()}
+    held = {(uid, aid): qty or 0.0 for uid, aid, qty in held_query.all()}
+    assets = {a.id: a for a in db.query(Asset).all()}
+    gaps = []
+
+    for key in sorted(set(lots) | set(held)):
+        asset = assets.get(key[1])
+
+        if asset is None or not has_lots(asset):
+            continue
+
+        lots_qty = lots.get(key, 0.0)
+        held_qty = held.get(key, 0.0)
+        gap = lots_qty - held_qty
+
+        if abs(gap) > quantity_tolerance(max(lots_qty, held_qty)):
+            gaps.append({
+                "user_id": key[0],
+                "asset_id": key[1],
+                "symbol": asset.symbol,
+                "lots_qty": lots_qty,
+                "held_qty": held_qty,
+                "gap": gap,
+            })
+
+    return gaps

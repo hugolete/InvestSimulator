@@ -10,7 +10,15 @@ const fmt = (value) =>
     Number(value ?? 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 const eur = (value) => (value === null || value === undefined ? "—" : `€${fmt(value)}`);
 const usd = (value) => (value === null || value === undefined ? "—" : `$${fmt(value)}`);
-const day = (iso) => (iso ? String(iso).slice(0, 10) : "—");
+// Jour local (AAAA-MM-JJ) : l'API renvoie de l'UTC avec fuseau ; couper la chaîne donnerait le jour UTC
+const day = (iso) => {
+    if (!iso) return "—";
+    const date = new Date(iso);
+    if (Number.isNaN(date.getTime())) return String(iso).slice(0, 10);
+    const pad = (n) => String(n).padStart(2, "0");
+
+    return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
+};
 
 const cardStyle = {
     backgroundColor: "#131b2e",
