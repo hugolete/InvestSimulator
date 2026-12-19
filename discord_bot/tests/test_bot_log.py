@@ -1,4 +1,4 @@
- """Tests for bot_log.py: reading decisions.log and formatting the trading bot's runs for Discord."""
+"""Tests for bot_log.py: reading decisions.log and formatting the trading bot's runs for Discord."""
 import json
 import sys
 from datetime import date

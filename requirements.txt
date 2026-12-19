@@ -9,3 +9,4 @@ SQLAlchemy~=2.0.43
 python-dotenv
 requests
 python-multipart
+alembic

@@ -87,12 +87,14 @@ class UserPosition(Base):
 
 class Order(Base):
     __tablename__ = "orders"
+    # AUTOINCREMENT : un id d'ordre supprimé n'est jamais réattribué (le bot et /cancel_order s'y réfèrent)
+    __table_args__ = {"sqlite_autoincrement": True}
 
     id = Column(Integer, primary_key=True, index=True)
-    user_id = Column(Integer, ForeignKey("users.id"))
-    asset_id = Column(Integer, ForeignKey("assets.id"))
+    user_id = Column(Integer, ForeignKey("users.id"), nullable=False)
+    asset_id = Column(Integer, ForeignKey("assets.id"), nullable=False)
 
-    order_type = Column(String)  # "STOP_LOSS" ou "TAKE_PROFIT"
+    order_type = Column(String, nullable=False)  # "STOP_LOSS" ou "TAKE_PROFIT"
     target_percentage = Column(Float)  # exemple : -7.5 ou 15.0
     trigger_price = Column(DOUBLE_PRECISION)  # Prix réel calculé à l'ouverture
     quantity = Column(DOUBLE_PRECISION)
