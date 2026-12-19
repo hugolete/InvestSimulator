@@ -7,6 +7,7 @@ from discord import app_commands
 import aiohttp
 from dotenv import load_dotenv
 from bot_log import LogUnavailable, get_log_path, read_entries, entries_for_day, run_embed, day_embed, entry_datetime
+from tax_format import format_taxes_embed, format_settle_preview, format_settle_result, portfolio_tax_fields, fmt_eur
 
 load_dotenv()
 
@@ -23,6 +24,11 @@ bot = commands.Bot(command_prefix="!", intents=intents)
 
 class APIError(Exception):
     """Erreur renvoyée par l'API, avec le message 'detail' de FastAPI."""
+
+    def __init__(self, message, status=None, detail=None):
+        super().__init__(message)
+        self.status = status
+        self.detail = detail  # detail brut (str, liste ou dict, ex. 409 du règlement des taxes)
 
 
 def format_api_detail(detail):
@@ -43,20 +49,29 @@ def format_api_detail(detail):
 
 async def _read_response(r: aiohttp.ClientResponse):
     if r.status >= 400:
+        raw = None
+
         try:
             body = await r.json(content_type=None)
-            detail = format_api_detail(body.get("detail")) if isinstance(body, dict) else None
+            raw = body.get("detail") if isinstance(body, dict) else None
+            detail = format_api_detail(raw)
         except Exception:
             detail = None
-        raise APIError(detail or f"HTTP {r.status}")
+
+        if detail is None and isinstance(raw, dict):
+            detail = raw.get("message")
+
+        raise APIError(detail or f"HTTP {r.status}", status=r.status, detail=raw)
     return await r.json()
 
 
-async def _api_request(method: str, path: str, data: dict | None = None, params: dict | None = None):
+async def _api_request(method: str, path: str, data: dict | None = None, params: dict | None = None,
+                       json: dict | None = None):
     # data   -> corps du formulaire (endpoints avec Form(...) : /api/buy, /api/sell)
     # params -> paramètres d'URL (endpoints avec paramètres simples : /api/profiles?name=...)
+    # json   -> corps JSON (endpoints avec un modèle : /api/profiles/{id}/taxes/settle)
     async with aiohttp.ClientSession() as s:
-        async with s.request(method, f"{API_BASE}{path}", data=data, params=params,
+        async with s.request(method, f"{API_BASE}{path}", data=data, params=params, json=json,
                              headers={"X-API-Key": API_KEY}) as r:
             return await _read_response(r)
 
@@ -67,6 +82,10 @@ async def api_get(path: str, params: dict | None = None):
 
 async def api_post(path: str, data: dict | None = None, params: dict | None = None):
     return await _api_request("POST", path, data=data, params=params)
+
+
+async def api_post_json(path: str, body: dict):
+    return await _api_request("POST", path, json=body)
 
 
 async def api_delete(path: str):
@@ -177,6 +196,9 @@ async def portfolio(interaction: discord.Interaction, user_id: int):
             val = float(a.get("worth", 0))
             lines.append(f"**{symbol}** × {qty:g} = {fmt_price(val)}")
         embed.add_field(name="Holdings", value="\n".join(lines) or "None", inline=False)
+
+    for f in portfolio_tax_fields(data):
+        embed.add_field(name=f["name"], value=f["value"], inline=f["inline"])
 
     await interaction.followup.send(embed=embed)
 
@@ -680,6 +702,148 @@ async def bot_today(interaction: discord.Interaction, details: bool = False):
     if details:
         for entry in today_runs:
             await interaction.followup.send(embed=to_embed(run_embed(entry)))
+
+
+# ── /taxes, /settle_taxes ─────────────────────────────────────────────────────
+
+def dict_to_embed(spec: dict) -> discord.Embed:
+    embed = discord.Embed(title=spec["title"], description=spec.get("description") or None, color=spec["color"])
+
+    for f in spec["fields"]:
+        embed.add_field(name=f["name"], value=f["value"], inline=f["inline"])
+
+    return embed
+
+
+async def profile_name(user_id: int) -> str:
+    """Nom du profil, ou 'profile N' si l'appel échoue (le nom est cosmétique)."""
+    try:
+        data = await api_get(f"/api/profiles/{user_id}")
+
+        return str(data.get("profileName") or f"profile {user_id}")
+    except Exception:
+        return f"profile {user_id}"
+
+
+@bot.tree.command(name="taxes", description="Show the Belgian taxes owed by a profile")
+@app_commands.describe(user_id="Profile ID", year="Only show this year's breakdown (totals stay all-time)")
+async def taxes(interaction: discord.Interaction, user_id: int, year: int | None = None):
+    await interaction.response.defer()
+    try:
+        data = await api_get(f"/api/profiles/{user_id}/taxes", params={"year": year} if year else None)
+    except Exception as e:
+        await interaction.followup.send(f"Error: {e}")
+        return
+
+    name = await profile_name(user_id)
+    await interaction.followup.send(embed=dict_to_embed(format_taxes_embed(data, name, year)))
+
+
+class SettleView(discord.ui.View):
+    """Boutons Confirm / Cancel du règlement ; seul l'utilisateur qui a lancé la commande peut cliquer."""
+
+    def __init__(self, owner_id: int, user_id: int, expected_eur: float, amount_eur: float | None, request_id: str):
+        super().__init__(timeout=60)
+        self.owner_id = owner_id
+        self.user_id = user_id
+        self.expected_eur = expected_eur
+        self.amount_eur = amount_eur
+        self.request_id = request_id
+        self.message = None
+        self.done = False
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.owner_id:
+            await interaction.response.send_message("Only the person who ran the command can use these buttons.", ephemeral=True)
+
+            return False
+
+        return True
+
+    def disable_all(self):
+        for item in self.children:
+            item.disabled = True
+
+    @discord.ui.button(label="Confirm", style=discord.ButtonStyle.success)
+    async def confirm(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if self.done:
+            return
+
+        self.done = True
+        self.disable_all()
+        self.stop()
+        await interaction.response.defer()
+
+        try:
+            result = await api_post_json(
+                f"/api/profiles/{self.user_id}/taxes/settle",
+                {
+                    "expected_outstanding_eur": self.expected_eur,
+                    "amount_eur": self.amount_eur,
+                    "source": "discord",
+                    "request_id": self.request_id,
+                },
+            )
+        except APIError as e:
+            if e.status == 409:
+                new = e.detail.get("outstanding_eur") if isinstance(e.detail, dict) else None
+                text = f"⚠️ The amount changed to **{fmt_eur(new)}**, run the command again." if new is not None \
+                    else "⚠️ The amount changed, run the command again."
+            else:
+                text = f"❌ {e}"
+
+            await interaction.edit_original_response(content=text, embed=None, view=self)
+
+            return
+        except Exception as e:
+            await interaction.edit_original_response(content=f"Error: {e}", embed=None, view=self)
+
+            return
+
+        await interaction.edit_original_response(content=None, embed=dict_to_embed(format_settle_result(result)), view=self)
+
+    @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary)
+    async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if self.done:
+            return
+
+        self.done = True
+        self.disable_all()
+        self.stop()
+        await interaction.response.edit_message(content="Cancelled, nothing paid.", embed=None, view=self)
+
+    async def on_timeout(self):
+        if self.done:
+            return
+
+        self.disable_all()
+
+        if self.message is not None:
+            try:
+                await self.message.edit(content="⏱️ Timed out, nothing paid.", view=self)
+            except discord.HTTPException:
+                pass
+
+
+@bot.tree.command(name="settle_taxes", description="Pay (or receive) the outstanding taxes from the profile's cash")
+@app_commands.describe(user_id="Profile ID", amount_eur="Partial amount in EUR (default: everything outstanding)")
+async def settle_taxes(interaction: discord.Interaction, user_id: int, amount_eur: app_commands.Range[float, 0.01, None] | None = None):
+    await interaction.response.defer()
+    try:
+        data = await api_get(f"/api/profiles/{user_id}/taxes")
+    except Exception as e:
+        await interaction.followup.send(f"Error: {e}")
+        return
+
+    preview = format_settle_preview(data, amount_eur)
+    embed = dict_to_embed(preview)
+
+    if not preview["can_confirm"]:
+        await interaction.followup.send(embed=embed)
+        return
+
+    view = SettleView(interaction.user.id, user_id, float(data.get("outstanding_eur")), amount_eur, str(interaction.id))
+    view.message = await interaction.followup.send(embed=embed, view=view, wait=True)
 
 
 # ── entry point ───────────────────────────────────────────────────────────────

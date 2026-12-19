@@ -5,6 +5,7 @@ import DashboardContent from "./components/DashboardContent";
 import CreateProfile from "./pages/CreateProfile";
 import AssetPage from "./pages/AssetPage";
 import Dashboard from "./pages/Dashboard";
+import TaxesPage from "./pages/TaxesPage";
 
 function App() {
     const [profileId, setProfileId] = useState(localStorage.getItem("profileId") ? parseInt(localStorage.getItem("profileId")) : null); // ← restaure au refresh
@@ -33,6 +34,8 @@ function App() {
               <Route index element={<DashboardContent />} />
               {/* 2. AssetPage (s'affiche sur /dashboard/asset/:symbol) */}
               <Route path="asset/:symbol" element={<AssetPage profileId={profileId}/>} />
+              {/* 3. Taxes (s'affiche sur /dashboard/taxes) */}
+              <Route path="taxes" element={<TaxesPage profileId={profileId}/>} />
           </Route>
         </Routes>
       </Router>

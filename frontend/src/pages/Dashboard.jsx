@@ -3,6 +3,7 @@ import {Navigate, Outlet, useNavigate} from "react-router-dom";
 import Sidebar from "../components/Sidebar";
 import {getAllPrices} from "../api/assets";
 import {editProfile, getProfile} from "../api/profiles";
+import {setTaxRegime} from "../api/taxes";
 import {Menu, PanelLeftClose, PanelLeftOpen, User, DollarSign, Wallet, Shield, X} from "lucide-react";
 
 function Dashboard({ profileId }) {
@@ -14,6 +15,7 @@ function Dashboard({ profileId }) {
     const navigate = useNavigate();
     const [newProfileName, setNewProfileName] = useState("");
     const [allPrices, setAllPrices] = useState({});
+    const [isTaxSaving, setIsTaxSaving] = useState(false);
 
     const handleNameChangeSubmit = async (e) => {
         e.preventDefault();
@@ -28,6 +30,20 @@ function Dashboard({ profileId }) {
             fetchProfileData(profileId);
         } catch (error) {
             alert(`Échec de la modification: ${error.message}`);
+        }
+    };
+
+    const handleTaxToggle = async (e) => {
+        const regime = e.target.checked ? "BE" : null;
+        setIsTaxSaving(true);
+
+        try {
+            await setTaxRegime(profileId, regime);
+            await fetchProfileData(profileId);
+        } catch (error) {
+            alert(`Échec de la modification des taxes: ${error.message}`);
+        } finally {
+            setIsTaxSaving(false);
         }
     };
 
@@ -134,6 +150,9 @@ function Dashboard({ profileId }) {
                                 Invest<span style={{ color: "#2962ff" }}>Simulator</span>
                             </span>
                             <span style={{ fontSize: "11px", backgroundColor: "rgba(41, 98, 255, 0.2)", color: "#38bdf8", padding: "2px 8px", borderRadius: "20px", fontWeight: "600" }}>PRO</span>
+                            {profile.tax_regime === "BE" && (
+                                <span style={{ fontSize: "11px", backgroundColor: "rgba(255, 152, 0, 0.15)", color: "#ff9800", padding: "2px 8px", borderRadius: "20px", fontWeight: "600" }}>🇧🇪 taxed</span>
+                            )}
                         </div>
                     </div>
 
@@ -185,7 +204,7 @@ function Dashboard({ profileId }) {
                 </header>
 
                 <main style={{ flexGrow: 1, padding: "24px", overflowY: "auto" }}>
-                    <Outlet context={{ profileData: profile, refreshProfile: refreshProfile, allPrices: allPrices }} />
+                    <Outlet context={{ profileData: profile, refreshProfile: refreshProfile, allPrices: allPrices, openProfileSettings: () => setIsProfileInfoOpen(true) }} />
                 </main>
             </div>
 
@@ -212,6 +231,17 @@ function Dashboard({ profileId }) {
                                 <span style={{ color: "#94a3b8" }}>Nom :</span>
                                 <span style={{ fontWeight: "600", color: "#38bdf8" }}>{profileName || "N/A"}</span>
                             </div>
+                            <label style={{ display: "flex", justifyContent: "space-between", alignItems: "center", backgroundColor: "#1a233d", padding: "10px 14px", borderRadius: "8px", cursor: "pointer" }}>
+                                <span style={{ color: "#94a3b8" }}>Belgian taxes :</span>
+                                <input
+                                    type="checkbox"
+                                    role="switch"
+                                    aria-label="Belgian taxes"
+                                    checked={profile.tax_regime === "BE"}
+                                    disabled={isTaxSaving}
+                                    onChange={handleTaxToggle}
+                                />
+                            </label>
                         </div>
 
                         <div style={{ display: 'flex', gap: '12px' }}>

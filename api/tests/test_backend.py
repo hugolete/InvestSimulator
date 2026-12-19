@@ -384,7 +384,7 @@ class TestSellAsset:
             asset_holding, currency_asset, currency_user, position
         ]
 
-        with patch("api.services.trade.get_prix", return_value=60000.0):
+        with patch("api.services.trade.get_prix", return_value=60000.0), patch("api.services.trade.record_sell"):
             from api.services.trade import sell_asset
             currency_amount, price = sell_asset(mock_user, mock_asset_btc, 0.5, "USD", "test", db)
 
@@ -1084,7 +1084,7 @@ class TestTradeEdgeCases:
             asset_holding, currency_asset, currency_user, position
         ]
 
-        with patch("api.services.trade.get_prix", return_value=60000.0):
+        with patch("api.services.trade.get_prix", return_value=60000.0), patch("api.services.trade.record_sell"):
             from api.services.trade import sell_asset
             sell_asset(mock_user, mock_asset_btc, 0.5, "USD", "test", db)
 
@@ -1110,7 +1110,7 @@ class TestTradeEdgeCases:
             asset_holding, currency_asset, currency_user, position
         ]
 
-        with patch("api.services.trade.get_prix", return_value=60000.0):
+        with patch("api.services.trade.get_prix", return_value=60000.0), patch("api.services.trade.record_sell"):
             from api.services.trade import sell_asset
             sell_asset(mock_user, mock_asset_btc, 0.5, "USD", "test", db)
 
@@ -1137,7 +1137,7 @@ class TestTradeEdgeCases:
             asset_holding, currency_asset, currency_user, position
         ]
 
-        with patch("api.services.trade.get_prix", return_value=180.0):
+        with patch("api.services.trade.get_prix", return_value=180.0), patch("api.services.trade.record_sell"):
             from api.services.trade import sell_asset
             currency_amount, price = sell_asset(mock_user, mock_asset_btc, round(held, 8), "USD", "test", db)
 

@@ -95,15 +95,15 @@ def test_tob_cap_applies(test_db):
         assert event.amount_eur_cents == 160_000  # plafond 1 600 EUR
 
 
-def test_untaxed_profile_has_no_rate_lookup_and_no_row(test_db):
+def test_untaxed_profile_has_no_tax_event_but_keeps_lots(test_db):
+    """Profil non taxé : aucune ligne au registre, mais le taux est lu et le lot FIFO est tenu."""
     with test_db() as s:
         user = make_user(s, regime=None)
-
-        with patch("api.services.fx.get_usd_per_eur", side_effect=AssertionError("pas d'appel FX")):
-            buy(s, user, "AAPL", 1000.0)
+        buy(s, user, "AAPL", 1000.0)
 
         assert s.query(TaxEvent).count() == 0
-        assert s.query(Trade).first().usd_per_eur is None
+        assert s.query(Trade).first().usd_per_eur == RATE
+        assert s.query(TaxLot).count() == 1
 
 
 def test_tob_category_from_type_when_column_empty(test_db):

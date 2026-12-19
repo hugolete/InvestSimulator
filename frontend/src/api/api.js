@@ -21,15 +21,19 @@ function formatErrorDetail(detail) {
 async function handleResponse(response) {
     if (!response.ok) {
         let message = null
+        let detail = null
         try {
             const body = await response.json()
-            message = formatErrorDetail(body?.detail)
+            detail = body?.detail ?? null
+            message = formatErrorDetail(detail)
         } catch {
             // corps vide ou non-JSON : on garde le message générique
         }
 
-        const error = new Error(message || `API error: ${response.status}`)
+        // detail brut conservé (ex. 409 des taxes : {message, outstanding_eur})
+        const error = new Error(message || (detail && detail.message) || `API error: ${response.status}`)
         error.status = response.status
+        error.detail = detail
         throw error
     }
     return response.json()
@@ -65,4 +69,4 @@ export const apiForm = async (path, data) => {
 export const apiGet = (path) => apiFetch(path)
 export const apiPost = (path, data) => apiFetch(path, { method: "POST", body: JSON.stringify(data) })
 export const apiDelete = (path) => apiFetch(path, { method: "DELETE" })
-export const apiPut = (path) => apiFetch(path, { method: "PUT" })
+export const apiPut = (path, data) => apiFetch(path, data === undefined ? { method: "PUT" } : { method: "PUT", body: JSON.stringify(data) })

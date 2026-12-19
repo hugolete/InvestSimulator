@@ -1,10 +1,12 @@
 import { useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { createProfile } from "../api/profiles";
+import { setTaxRegime } from "../api/taxes";
 import { UserPlus, ArrowLeft } from "lucide-react";
 
 export default function CreateProfile() {
     const [name, setName] = useState("");
+    const [taxed, setTaxed] = useState(true);
     const navigate = useNavigate();
 
     const handleSubmit = async (e) => {
@@ -15,7 +17,15 @@ export default function CreateProfile() {
         }
 
         try {
-            await createProfile(name);
+            const created = await createProfile(name);
+            // Les nouveaux profils sont taxés par défaut côté serveur : on n'appelle l'API que si la case est décochée
+            if (!taxed && created?.id) {
+                try {
+                    await setTaxRegime(created.id, null);
+                } catch (taxErr) {
+                    alert(`Profil créé, mais impossible de désactiver les taxes : ${taxErr.message}`);
+                }
+            }
             alert("Profil créé avec succès !");
             navigate("/");
         } catch (err) {
@@ -104,6 +114,15 @@ export default function CreateProfile() {
                             }}
                         />
                     </div>
+
+                    <label style={{ display: "flex", alignItems: "center", gap: "10px", marginBottom: "24px", fontSize: "14px", color: "#cbd5e1", cursor: "pointer" }}>
+                        <input
+                            type="checkbox"
+                            checked={taxed}
+                            onChange={(e) => setTaxed(e.target.checked)}
+                        />
+                        🇧🇪 Appliquer les taxes belges (TOB, plus-values)
+                    </label>
 
                     <button
                         type="submit"

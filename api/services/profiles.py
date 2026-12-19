@@ -5,6 +5,7 @@ from fastapi import HTTPException
 from api.db.models import User, Asset, UserAsset, Trade, UserPosition, Order
 from api.services.prices import get_prix
 from api.services.taxes import delete_user_tax_data
+from api.services.tax_views import portfolio_tax_fields
 
 
 FAVORITES_DIR = "api/data/favorites"
@@ -52,7 +53,8 @@ def get_portfolio(user_id: int, db: Session):
         "assets": assets,
         "total_worth": total_worth,
         "performance": get_performance(user_id,2000, db),
-        "allocation": get_allocation(user_id, db)
+        "allocation": get_allocation(user_id, db),
+        **portfolio_tax_fields(db, user, total_worth)
     }
 
 

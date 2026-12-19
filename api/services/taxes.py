@@ -12,7 +12,9 @@ from fastapi import HTTPException
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
-from api.db.models import TaxEvent, TaxGuard, TaxLot, TaxLotDisposal, TaxYear, TAX_EVENT_TYPES
+from api.db.models import (
+    Asset, TaxEvent, TaxGuard, TaxLot, TaxLotDisposal, TaxYear, Trade, User, UserAsset, TAX_EVENT_TYPES,
+)
 from api.services import fx
 from api.services.tax_math import cents_to_eur, round_half_up, tob_eur_cents
 from api.services.tax_rules_be import tob_rule
@@ -159,6 +161,402 @@ def usd_per_eur_or_none():
         return fx.get_usd_per_eur()
     except fx.FxRateUnavailable:
         return None
+
+
+SETTLE_SOURCES = ("frontend", "discord", "api")
+USD_ASSET_ID = 4
+
+
+def get_user_or_404(db: Session, user_id: int):
+    user = db.query(User).filter(User.id == user_id).first()
+
+    if user is None:
+        raise HTTPException(status_code=404, detail="Profil introuvable")
+
+    return user
+
+
+def _iso(dt) -> str | None:
+    return dt.isoformat() if dt is not None else None
+
+
+def _per_year_rows(db: Session, user_id: int) -> dict:
+    """{année: [dû inscrit, réglé]} en centimes, tout l'historique du profil."""
+    rows = (
+        db.query(TaxEvent.tax_year, TaxEvent.tax_type, func.sum(TaxEvent.amount_eur_cents))
+        .filter(TaxEvent.user_id == user_id)
+        .group_by(TaxEvent.tax_year, TaxEvent.tax_type)
+        .all()
+    )
+    years = {}
+
+    for tax_year, tax_type, cents in rows:
+        entry = years.setdefault(tax_year, [0, 0])
+
+        if tax_type == "SETTLEMENT":
+            entry[1] -= int(cents)
+        else:
+            entry[0] += int(cents)
+
+    return years
+
+
+def _year_counters(row: TaxYear) -> dict:
+    """Compteurs d'une année + valeurs dérivées (plan §4b), en euros."""
+    net = row.cgt_gains_eur_cents - row.cgt_losses_eur_cents
+    compl_usable = min(row.compl_available_eur_cents, row.compl_cap_eur_cents)
+    total = row.exemption_base_eur_cents + compl_usable
+    used = min(max(net, 0), total)
+    compl_used = row.compl_used_eur_cents if row.closed else min(max(net, 0), compl_usable)
+
+    return {
+        "year": row.year,
+        "gains_eur": cents_to_eur(row.cgt_gains_eur_cents),
+        "losses_eur": cents_to_eur(row.cgt_losses_eur_cents),
+        "net_gain_eur": cents_to_eur(net),
+        "exemption_total_eur": cents_to_eur(total),
+        "exemption_used_eur": cents_to_eur(used),
+        "exemption_remaining_eur": cents_to_eur(total - used),
+        "compl_available_eur": cents_to_eur(row.compl_available_eur_cents),
+        "compl_used_eur": cents_to_eur(compl_used),
+        "cgt_due_eur": cents_to_eur(row.cgt_due_eur_cents),
+        "cgt_booked_eur": cents_to_eur(row.cgt_booked_eur_cents),
+        "tob_owed_eur": cents_to_eur(row.tob_owed_eur_cents),
+        "closed": bool(row.closed),
+    }
+
+
+def _cash_usd(db: Session, user_id: int) -> float:
+    row = db.query(UserAsset).filter(UserAsset.user_id == user_id, UserAsset.asset_id == USD_ASSET_ID).first()
+
+    return row.quantity if row is not None and row.quantity is not None else 0.0
+
+
+def get_tax_summary(db: Session, user_id: int, year: int | None = None) -> dict:
+    """Réponse de GET /taxes (contrat TAX_API_CONTRACT).
+
+    `year` ne filtre que by_year, years et settlements ; les totaux, by_type et by_asset
+    restent sur tout l'historique.
+    """
+    user = get_user_or_404(db, user_id)
+    totals = get_totals(db, user_id)
+    rate = usd_per_eur_or_none()
+    cash = _cash_usd(db, user_id)
+    outstanding = totals["outstanding_eur"]
+    outstanding_usd = round(outstanding * rate, 2) if rate is not None else None
+
+    if outstanding <= 0:
+        can_settle = True
+    else:
+        can_settle = outstanding_usd is not None and round(cash, 2) >= outstanding_usd
+
+    by_year = []
+
+    for tax_year, (booked, settled) in sorted(_per_year_rows(db, user_id).items()):
+        if year is not None and tax_year != year:
+            continue
+
+        by_year.append({
+            "year": tax_year,
+            "booked_eur": cents_to_eur(booked),
+            "settled_eur": cents_to_eur(settled),
+            "outstanding_eur": cents_to_eur(booked - settled),
+        })
+
+    asset_rows = (
+        db.query(TaxEvent.asset_id, Asset.symbol, func.sum(TaxEvent.amount_eur_cents).label("total"))
+        .join(Asset, Asset.id == TaxEvent.asset_id)
+        .filter(TaxEvent.user_id == user_id, TaxEvent.tax_type != "SETTLEMENT", TaxEvent.asset_id.isnot(None))
+        .group_by(TaxEvent.asset_id, Asset.symbol)
+        .order_by(func.sum(TaxEvent.amount_eur_cents).desc(), Asset.symbol)
+        .all()
+    )
+    by_asset = [
+        {"asset_id": asset_id, "symbol": symbol, "booked_eur": cents_to_eur(int(total))}
+        for asset_id, symbol, total in asset_rows
+    ]
+
+    year_query = db.query(TaxYear).filter(TaxYear.user_id == user_id)
+
+    if year is not None:
+        year_query = year_query.filter(TaxYear.year == year)
+
+    years = [_year_counters(row) for row in year_query.order_by(TaxYear.year).all()]
+
+    settlement_query = db.query(TaxEvent).filter(TaxEvent.user_id == user_id, TaxEvent.tax_type == "SETTLEMENT")
+
+    if year is not None:
+        settlement_query = settlement_query.filter(TaxEvent.tax_year == year)
+
+    settlements = [
+        {
+            "created_at": _iso(e.created_at),
+            "tax_year": e.tax_year,
+            "amount_eur": cents_to_eur(-e.amount_eur_cents),
+            "amount_usd": cents_to_eur(-e.amount_usd_cents),
+            "usd_per_eur": e.usd_per_eur,
+            "source": e.source,
+        }
+        for e in settlement_query.order_by(TaxEvent.id.desc()).all()
+    ]
+
+    return {
+        "tax_regime": user.tax_regime,
+        "usd_per_eur_now": rate,
+        "cash_usd": round(cash, 2),
+        "can_settle": can_settle,
+        "booked_eur": totals["booked_eur"],
+        "settled_eur": totals["settled_eur"],
+        "outstanding_eur": outstanding,
+        "outstanding_usd": outstanding_usd,
+        "by_type": totals["by_type"],
+        "by_year": by_year,
+        "by_asset": by_asset,
+        "years": years,
+        "settlements": settlements,
+    }
+
+
+def list_events(db: Session, user_id: int, year=None, tax_type=None, symbol=None, limit=50, offset=0) -> dict:
+    """Lignes du registre, plus récentes d'abord, paginées et filtrables."""
+    query = (
+        db.query(TaxEvent, Asset.symbol)
+        .outerjoin(Asset, Asset.id == TaxEvent.asset_id)
+        .filter(TaxEvent.user_id == user_id)
+    )
+
+    if year is not None:
+        query = query.filter(TaxEvent.tax_year == year)
+
+    if tax_type:
+        query = query.filter(TaxEvent.tax_type == tax_type)
+
+    if symbol:
+        query = query.filter(Asset.symbol == symbol)
+
+    total = query.count()
+    rows = query.order_by(TaxEvent.id.desc()).offset(offset).limit(limit).all()
+    items = []
+
+    for e, sym in rows:
+        items.append({
+            "id": e.id,
+            "created_at": _iso(e.created_at),
+            "tax_type": e.tax_type,
+            "tax_year": e.tax_year,
+            "symbol": sym,
+            "trade_id": e.trade_id,
+            "base_usd": e.base_usd,
+            "rate": e.rate,
+            "amount_eur": cents_to_eur(e.amount_eur_cents),
+            "amount_usd": cents_to_eur(e.amount_usd_cents),
+            "usd_per_eur": e.usd_per_eur,
+            "source": e.source,
+        })
+
+    return {"total": total, "items": items}
+
+
+def list_disposals(db: Session, user_id: int, year=None) -> dict:
+    """Cessions (une ligne par lot consommé), plus récentes d'abord."""
+    query = (
+        db.query(TaxLotDisposal, Trade.timestamp, Asset.symbol)
+        .join(Trade, Trade.id == TaxLotDisposal.sell_trade_id)
+        .join(Asset, Asset.id == TaxLotDisposal.asset_id)
+        .filter(TaxLotDisposal.user_id == user_id)
+    )
+
+    if year is not None:
+        query = query.filter(TaxLotDisposal.tax_year == year)
+
+    items = []
+
+    for d, timestamp, sym in query.order_by(Trade.timestamp.desc(), TaxLotDisposal.id.desc()).all():
+        items.append({
+            "date": _iso(timestamp),
+            "symbol": sym,
+            "qty": d.qty,
+            "proceeds_eur": cents_to_eur(d.proceeds_eur_cents),
+            "cost_eur": cents_to_eur(d.cost_eur_cents),
+            "gain_eur": cents_to_eur(d.gain_eur_cents),
+            "taxed": bool(d.taxed),
+            "tax_year": d.tax_year,
+        })
+
+    return {"items": items}
+
+
+def set_tax_regime(db: Session, user, regime) -> dict:
+    """Active ("BE") ou désactive (None) le régime ; une ligne REGIME_CHANGE (0 €) seulement si la valeur change."""
+    if regime is not None and regime != TAX_REGIME_BE:
+        raise HTTPException(status_code=400, detail=f"Régime fiscal inconnu : {regime!r} (attendu \"BE\" ou null)")
+
+    if user.tax_regime == regime:
+        return {"tax_regime": regime, "changed": False}
+
+    previous = user.tax_regime
+    rate = usd_per_eur_or_none()
+    user.tax_regime = regime
+    event = book_event(
+        db, user.id, "REGIME_CHANGE", 0, rate or 1.0, datetime.now(timezone.utc).year,
+        details={"from": previous, "to": regime},
+    )
+    event.usd_per_eur = rate
+    db.commit()
+
+    return {"tax_regime": regime, "changed": True}
+
+
+def _find_settlement(db: Session, user_id: int, request_id: str):
+    """Première ligne SETTLEMENT d'un règlement (elle porte le résultat complet dans `details`)."""
+    return (
+        db.query(TaxEvent)
+        .filter(TaxEvent.user_id == user_id, TaxEvent.tax_type == "SETTLEMENT", TaxEvent.request_id == request_id)
+        .first()
+    )
+
+
+def _replayed(event: TaxEvent) -> dict:
+    result = json.loads(event.details)["result"]
+    result["already_processed"] = True
+
+    return result
+
+
+def _allocate(per_year: dict, amount_cents: int, paying: bool) -> list:
+    """Répartit le montant sur les années, la plus ancienne en premier : [(année, centimes)]."""
+    allocation = []
+    remaining = amount_cents
+
+    for year, outstanding in sorted(per_year.items()):
+        if remaining <= 0:
+            break
+
+        room = outstanding if paying else -outstanding
+
+        if room <= 0:
+            continue
+
+        part = min(room, remaining)
+        allocation.append((year, part))
+        remaining -= part
+
+    return allocation
+
+
+def settle_taxes(db: Session, user, expected_outstanding_eur: float, amount_eur, source: str, request_id: str) -> dict:
+    """Règle (ou encaisse, si crédit) des taxes : plan §5b. Commit lui-même ; atomique et idempotent.
+
+    La transaction est ouverte en BEGIN IMMEDIATE (verrou d'écriture pris avant de lire le dû).
+    Aucun Trade n'est créé : la trésorerie USD bouge, le registre reçoit une ligne SETTLEMENT par année.
+    """
+    user_id = user.id
+
+    if not request_id:
+        raise HTTPException(status_code=400, detail="request_id obligatoire")
+
+    # Termine toute transaction déjà ouverte (lecture du profil par la route) : un BEGIN IMMEDIATE
+    # n'est possible qu'en début de transaction
+    db.commit()
+    db.connection(execution_options={"immediate": True})
+
+    try:
+        get_user_or_404(db, user_id)
+        previous = _find_settlement(db, user_id, request_id)
+
+        if previous is not None:
+            result = _replayed(previous)
+            db.rollback()
+
+            return result
+
+        per_year_rows = _per_year_rows(db, user_id)
+        per_year = {year: booked - settled for year, (booked, settled) in per_year_rows.items()}
+        outstanding = sum(per_year.values())
+
+        if outstanding != round_half_up(expected_outstanding_eur):
+            raise HTTPException(status_code=409, detail={
+                "message": "Le montant dû a changé depuis son affichage",
+                "outstanding_eur": cents_to_eur(outstanding),
+            })
+
+        if outstanding == 0:
+            raise HTTPException(status_code=400, detail="Aucune taxe à régler : rien n'est dû")
+
+        paying = outstanding > 0
+
+        if amount_eur is None:
+            amount_cents = abs(outstanding)
+        else:
+            amount_cents = round_half_up(amount_eur)
+
+            if amount_cents <= 0:
+                raise HTTPException(status_code=400, detail="Le montant doit être strictement positif")
+
+            if amount_cents > abs(outstanding):
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Montant supérieur au solde ({cents_to_eur(abs(outstanding)):.2f} EUR)",
+                )
+
+        rate = get_rate_or_503()
+        usd_cents = round_half_up(amount_cents / 100 * rate)
+        cash_row = (
+            db.query(UserAsset).filter(UserAsset.user_id == user_id, UserAsset.asset_id == USD_ASSET_ID).first()
+        )
+        cash_before = round(cash_row.quantity or 0.0, 2) if cash_row is not None else 0.0
+
+        if paying and cents_to_eur(usd_cents) > cash_before:
+            raise HTTPException(
+                status_code=400,
+                detail=f"insufficient cash: ${cents_to_eur(usd_cents):.2f} needed, ${cash_before:.2f} available",
+            )
+
+        if cash_row is None:
+            cash_row = UserAsset(user_id=user_id, asset_id=USD_ASSET_ID, quantity=0.0)
+            db.add(cash_row)
+
+        cash_after = round(cash_before - cents_to_eur(usd_cents) if paying else cash_before + cents_to_eur(usd_cents), 2)
+        cash_row.quantity = cash_after
+
+        allocation = _allocate(per_year, amount_cents, paying)
+        sign = -1 if paying else 1
+        usd_left = usd_cents
+
+        for index, (year, part) in enumerate(allocation):
+            part_usd = usd_left if index == len(allocation) - 1 else round_half_up(part / 100 * rate)
+            usd_left -= part_usd
+            event = book_event(
+                db, user_id, "SETTLEMENT", sign * part, rate, year,
+                source=source,
+                # La contrainte UNIQUE(user_id, request_id) n'autorise qu'une ligne par id : suffixe pour les suivantes
+                request_id=request_id if index == 0 else f"{request_id}#{index + 1}",
+            )
+            event.amount_usd_cents = sign * part_usd
+
+            if index == 0:
+                first_event = event
+
+        result = {
+            "direction": "pay" if paying else "receive",
+            "amount_eur": cents_to_eur(amount_cents),
+            "amount_usd": cents_to_eur(usd_cents),
+            "usd_per_eur": rate,
+            "cash_before_usd": cash_before,
+            "cash_after_usd": cash_after,
+            "outstanding_eur": cents_to_eur(outstanding + amount_cents * sign),
+            "allocation": [{"year": year, "amount_eur": cents_to_eur(part)} for year, part in allocation],
+        }
+        first_event.details = json.dumps({"result": result})
+        db.commit()
+    except Exception:
+        db.rollback()
+
+        raise
+
+    result["already_processed"] = False
+
+    return result
 
 
 def delete_user_tax_data(db: Session, user_id: int) -> None:

@@ -9,7 +9,9 @@ from api.services.orders import check_triggers, set_protection, delete_order
 from .db.models import Asset, User, Trade, UserPosition, Order
 from .db.db import get_db, engine, SessionLocal
 from .db.schema_check import check_schema_is_current
-from .services import profiles, taxes
+from .services import profiles, taxes, tax_views
+from .routes.taxes import router as taxes_router
+from .services.tax_lots import MissingTaxLotError
 from .services.binance_ws import run_ws
 from .services.finnhub_ws import run_finnhub_ws, get_stock_prices
 from .services.trade import buy_asset, sell_asset
@@ -205,9 +207,11 @@ def history(user_id: int, db: Session = Depends(get_db)):
     tradeHistory = db.query(Trade).filter(Trade.user_id == user.id).all()
 
     result = []
+    tax_by_trade = tax_views.trade_tax_map(db, user.id)
 
     for trade in tradeHistory:
         asset = db.query(Asset).filter(Asset.id == trade.asset_id).first()
+        trade_taxes = tax_by_trade.get(trade.id, {})
 
         result.append({
             "symbol": asset.symbol,
@@ -216,7 +220,9 @@ def history(user_id: int, db: Session = Depends(get_db)):
             "quantity": trade.quantity,
             "price": trade.price,
             "timestamp": trade.timestamp,
-            "comment": trade.comment
+            "comment": trade.comment,
+            "tob_eur": trade_taxes.get("tob_eur", 0.0),
+            "cgt_eur": trade_taxes.get("cgt_eur", 0.0)
         })
 
     return result
@@ -313,7 +319,11 @@ def sell_endpoint(user_id:int = Form(...), symbol:str = Form(...), asset_amount:
     user = db.query(User).filter(User.id == user_id).first()
     asset = db.query(Asset).filter(Asset.symbol == symbol).first()
 
-    currency_amount, price = sell_asset(user,asset,asset_amount,currency,comment,db)
+    try:
+        currency_amount, price = sell_asset(user,asset,asset_amount,currency,comment,db)
+    except MissingTaxLotError as e:
+        # Historique d'achats non rejoué : python -m api.scripts.build_tax_lots (voir le plan, étape 3)
+        raise HTTPException(status_code=409, detail=f"Lots fiscaux manquants, vente refusée : {e}")
 
     symbol_currency = ""
 
@@ -331,23 +341,13 @@ def sell_endpoint(user_id:int = Form(...), symbol:str = Form(...), asset_amount:
         "price": f"{price}{symbol_currency}",
         "total_price": f"{total_price}{symbol_currency}",
         "comment": comment,
+        "cgt_eur": db.info.get("cgt", 0.0),
         **taxes.tob_response_fields(db, user_id)
     }
 
 
-# taxes dues d'un profil (totaux ; le détail et le règlement arrivent à l'étape 2 du plan)
-@app.get("/api/profiles/{user_id}/taxes")
-def get_taxes(user_id: int, db: Session = Depends(get_db)):
-    user = db.query(User).filter(User.id == user_id).first()
-
-    if not user:
-        raise HTTPException(status_code=404, detail="Profil introuvable")
-
-    return {
-        "tax_regime": user.tax_regime,
-        "usd_per_eur_now": taxes.usd_per_eur_or_none(),
-        **taxes.get_totals(db, user_id)
-    }
+# routes des taxes : consultation, règlement, bascule du régime (api/routes/taxes.py)
+app.include_router(taxes_router)
 
 
 # convertir entre USD et EUR

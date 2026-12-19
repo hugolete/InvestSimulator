@@ -5,12 +5,13 @@ import requests
 from sqlalchemy.orm import Session
 from api.db.models import Trade, UserAsset, Asset, UserPosition
 from api.services.prices import get_prix
+from api.services.tax_lots import QUANTITY_EPSILON, add_tob_to_year, book_cgt_ytd, record_buy, record_sell
+from api.services.tax_math import round_half_up
 from api.services.taxes import is_taxed, book_tob, get_rate_or_503
 
-
-# Tolérance sur les quantités détenues : /positions arrondit à 8 décimales (écart jusqu'à 5e-9),
-# et le bouton "Max" du front ou un bot renvoie cette valeur arrondie.
-QUANTITY_EPSILON = 1e-8
+# QUANTITY_EPSILON (tolérance sur les quantités détenues : /positions arrondit à 8 décimales,
+# écart jusqu'à 5e-9, et le bouton "Max" du front ou un bot renvoie cette valeur arrondie)
+# est définie dans tax_lots et réexportée ici.
 
 
 def ensure_positive_amount(value, label: str):
@@ -22,6 +23,12 @@ def ensure_positive_amount(value, label: str):
 
     if not valid:
         raise HTTPException(status_code=400, detail=f"{label} invalide : doit être un nombre strictement positif")
+
+
+def book_tob_counter(db: Session, user, trade, tob) -> None:
+    """Reporte la TOB qui vient d'être inscrite ((eur, usd) ou None) dans le compteur annuel."""
+    if tob:
+        add_tob_to_year(db, user.id, (trade.timestamp or datetime.now()).year, round_half_up(tob[0]))
 
 
 def buy_asset(user,asset,amount_fiat:float,currency:str,comment:str,db:Session):
@@ -46,9 +53,11 @@ def buy_asset(user,asset,amount_fiat:float,currency:str,comment:str,db:Session):
     if user is None or asset is None:
         raise HTTPException(status_code=400, detail="Utilisateur ou asset inexistant")
 
-    # Taux EUR/USD récupéré AVANT d'ouvrir la transaction (appel réseau) ; seulement si le profil est taxé
-    usd_per_eur = get_rate_or_503() if is_taxed(user) else None
+    # Taux EUR/USD récupéré AVANT d'ouvrir la transaction (appel réseau) ; pour tous les profils,
+    # car les lots FIFO sont tenus même pour un profil non taxé
+    usd_per_eur = get_rate_or_503()
     db.info["tob"] = None
+    db.info["cgt"] = 0.0
 
     try:
         price = get_prix(asset.id)
@@ -110,9 +119,13 @@ def buy_asset(user,asset,amount_fiat:float,currency:str,comment:str,db:Session):
         currency_user.quantity -= amount_fiat
 
         # TOB inscrite au registre dans la même transaction que le trade (la trésorerie n'est pas touchée)
-        if usd_per_eur is not None:
-            db.flush()  # attribue trade.id
-            db.info["tob"] = book_tob(db, user, asset, trade, amount_fiat, usd_per_eur)
+        db.flush()  # attribue trade.id
+        tob = book_tob(db, user, asset, trade, amount_fiat, usd_per_eur)
+        db.info["tob"] = tob
+        book_tob_counter(db, user, trade, tob)
+
+        # lot FIFO de cet achat (tous profils)
+        record_buy(db, user, asset, trade, usd_per_eur)
 
         db.commit()
         db.refresh(trade)
@@ -155,9 +168,11 @@ def sell_asset(user,asset,amount_asset:float,currency:str,comment:str,db:Session
     if currency_user is None:
         raise HTTPException(status_code=400, detail="Monnaie inexistante")
 
-    # Taux EUR/USD récupéré AVANT d'ouvrir la transaction (appel réseau) ; seulement si le profil est taxé
-    usd_per_eur = get_rate_or_503() if is_taxed(user) else None
+    # Taux EUR/USD récupéré AVANT d'ouvrir la transaction (appel réseau) ; pour tous les profils,
+    # car les lots FIFO sont tenus même pour un profil non taxé
+    usd_per_eur = get_rate_or_503()
     db.info["tob"] = None
+    db.info["cgt"] = 0.0
 
     try:
         price = get_prix(asset.id)
@@ -198,9 +213,16 @@ def sell_asset(user,asset,amount_asset:float,currency:str,comment:str,db:Session
         currency_user.quantity += currency_amount
 
         # TOB inscrite au registre dans la même transaction que le trade (la trésorerie n'est pas touchée)
-        if usd_per_eur is not None:
-            db.flush()  # attribue trade.id
-            db.info["tob"] = book_tob(db, user, asset, trade, currency_amount, usd_per_eur)
+        db.flush()  # attribue trade.id
+        tob = book_tob(db, user, asset, trade, currency_amount, usd_per_eur)
+        db.info["tob"] = tob
+        book_tob_counter(db, user, trade, tob)
+
+        # consommation FIFO des lots, puis impôt sur les plus-values cumulé de l'année (profil taxé)
+        record_sell(db, user, asset, trade, usd_per_eur)
+
+        if is_taxed(user):
+            db.info["cgt"] = book_cgt_ytd(db, user, trade, usd_per_eur)
 
         db.commit()
         db.refresh(trade)

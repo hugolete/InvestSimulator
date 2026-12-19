@@ -2,7 +2,7 @@ import React, {useCallback, useEffect, useState} from "react";
 import {useNavigate} from "react-router-dom";
 import {getAssets} from "../api/assets";
 import {addFavorite, getFavorites, deleteFavorite} from "../api/favorites";
-import {Search, Star, TrendingUp, Plus, Minus, LayoutDashboard, ChevronRight, X} from "lucide-react";
+import {Search, Star, TrendingUp, Plus, Minus, LayoutDashboard, ChevronRight, X, Receipt} from "lucide-react";
 
 export default function Sidebar({isOpen, profileId, allPrices}) {
     const navigate = useNavigate();
@@ -165,6 +165,30 @@ export default function Sidebar({isOpen, profileId, allPrices}) {
                     >
                         <LayoutDashboard size={18} color="#38bdf8" />
                         <span>Dashboard Principal</span>
+                    </button>
+
+                    {/* Taxes button */}
+                    <button
+                        onClick={() => navigate("/dashboard/taxes")}
+                        style={{
+                            width: "100%",
+                            padding: "12px 16px",
+                            backgroundColor: "#1a233d",
+                            color: "#f8fafc",
+                            border: "1px solid #2a3a5e",
+                            borderRadius: "10px",
+                            fontSize: "14px",
+                            fontWeight: "600",
+                            display: "flex",
+                            alignItems: "center",
+                            gap: "10px",
+                            cursor: "pointer",
+                            textAlign: "left",
+                            marginTop: "-10px"
+                        }}
+                    >
+                        <Receipt size={18} color="#38bdf8" />
+                        <span>Taxes</span>
                     </button>
 
                     {/* Top Assets */}
