@@ -6,9 +6,10 @@ from dotenv import load_dotenv
 from fastapi import FastAPI, Depends, HTTPException, Form, Header, Query
 from sqlalchemy.orm import Session
 from api.services.orders import check_triggers, set_protection, delete_order
-from .db.models import Asset, Base, User, Trade, UserPosition, Order
+from .db.models import Asset, User, Trade, UserPosition, Order
 from .db.db import get_db, engine, SessionLocal
-from .services import profiles
+from .db.schema_check import check_schema_is_current
+from .services import profiles, taxes
 from .services.binance_ws import run_ws
 from .services.finnhub_ws import run_finnhub_ws, get_stock_prices
 from .services.trade import buy_asset, sell_asset
@@ -26,7 +27,7 @@ async def verify_key(x_api_key: str = Header(...)):
 
 load_dotenv()
 
-Base.metadata.create_all(bind=engine)
+check_schema_is_current(engine)
 app = FastAPI(dependencies=[Depends(verify_key)])
 
 app.add_middleware(
@@ -301,7 +302,8 @@ def buy_endpoint(user_id:int = Form(...), symbol:str = Form(...), amount_fiat:fl
         "price": f"{amount_fiat}{symbol_currency}",
         "assetUnitPrice": f"{price}{symbol_currency}",
         "total_price": f"{total_price}{symbol_currency}",
-        "comment": comment
+        "comment": comment,
+        **taxes.tob_response_fields(db, user_id)
     }
 
 
@@ -328,7 +330,23 @@ def sell_endpoint(user_id:int = Form(...), symbol:str = Form(...), asset_amount:
         "amount": asset_amount,
         "price": f"{price}{symbol_currency}",
         "total_price": f"{total_price}{symbol_currency}",
-        "comment": comment
+        "comment": comment,
+        **taxes.tob_response_fields(db, user_id)
+    }
+
+
+# taxes dues d'un profil (totaux ; le détail et le règlement arrivent à l'étape 2 du plan)
+@app.get("/api/profiles/{user_id}/taxes")
+def get_taxes(user_id: int, db: Session = Depends(get_db)):
+    user = db.query(User).filter(User.id == user_id).first()
+
+    if not user:
+        raise HTTPException(status_code=404, detail="Profil introuvable")
+
+    return {
+        "tax_regime": user.tax_regime,
+        "usd_per_eur_now": taxes.usd_per_eur_or_none(),
+        **taxes.get_totals(db, user_id)
     }
 
 

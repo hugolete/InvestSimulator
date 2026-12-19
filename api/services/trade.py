@@ -5,6 +5,7 @@ import requests
 from sqlalchemy.orm import Session
 from api.db.models import Trade, UserAsset, Asset, UserPosition
 from api.services.prices import get_prix
+from api.services.taxes import is_taxed, book_tob, get_rate_or_503
 
 
 # Tolérance sur les quantités détenues : /positions arrondit à 8 décimales (écart jusqu'à 5e-9),
@@ -45,6 +46,10 @@ def buy_asset(user,asset,amount_fiat:float,currency:str,comment:str,db:Session):
     if user is None or asset is None:
         raise HTTPException(status_code=400, detail="Utilisateur ou asset inexistant")
 
+    # Taux EUR/USD récupéré AVANT d'ouvrir la transaction (appel réseau) ; seulement si le profil est taxé
+    usd_per_eur = get_rate_or_503() if is_taxed(user) else None
+    db.info["tob"] = None
+
     try:
         price = get_prix(asset.id)
 
@@ -59,7 +64,8 @@ def buy_asset(user,asset,amount_fiat:float,currency:str,comment:str,db:Session):
             side="BUY",
             quantity=asset_amount,
             price=price,
-            comment=comment
+            comment=comment,
+            usd_per_eur=usd_per_eur
         )
 
         db.add(trade)
@@ -103,6 +109,11 @@ def buy_asset(user,asset,amount_fiat:float,currency:str,comment:str,db:Session):
         # enlever la currency utilisée pour l'achat
         currency_user.quantity -= amount_fiat
 
+        # TOB inscrite au registre dans la même transaction que le trade (la trésorerie n'est pas touchée)
+        if usd_per_eur is not None:
+            db.flush()  # attribue trade.id
+            db.info["tob"] = book_tob(db, user, asset, trade, amount_fiat, usd_per_eur)
+
         db.commit()
         db.refresh(trade)
         db.refresh(assetToUpdate)
@@ -144,6 +155,10 @@ def sell_asset(user,asset,amount_asset:float,currency:str,comment:str,db:Session
     if currency_user is None:
         raise HTTPException(status_code=400, detail="Monnaie inexistante")
 
+    # Taux EUR/USD récupéré AVANT d'ouvrir la transaction (appel réseau) ; seulement si le profil est taxé
+    usd_per_eur = get_rate_or_503() if is_taxed(user) else None
+    db.info["tob"] = None
+
     try:
         price = get_prix(asset.id)
 
@@ -158,7 +173,8 @@ def sell_asset(user,asset,amount_asset:float,currency:str,comment:str,db:Session
             side="SELL",
             quantity=amount_asset,
             price=price,
-            comment=comment
+            comment=comment,
+            usd_per_eur=usd_per_eur
         )
 
         db.add(trade)
@@ -180,6 +196,11 @@ def sell_asset(user,asset,amount_asset:float,currency:str,comment:str,db:Session
 
         # ajouter la currency obtenue avec la vente
         currency_user.quantity += currency_amount
+
+        # TOB inscrite au registre dans la même transaction que le trade (la trésorerie n'est pas touchée)
+        if usd_per_eur is not None:
+            db.flush()  # attribue trade.id
+            db.info["tob"] = book_tob(db, user, asset, trade, currency_amount, usd_per_eur)
 
         db.commit()
         db.refresh(trade)
@@ -248,7 +269,7 @@ def convert_currencies(amount: float,from_symbol:str,to_symbol:str,user,db:Sessi
 
 def get_fiat_rate(from_symbol: str, to_symbol: str) -> float:
     url = f"https://api.frankfurter.app/latest?from={from_symbol}&to={to_symbol}"
-    response = requests.get(url)
-    data = response.json()
+    with requests.get(url, timeout=5) as response:
+        data = response.json()
 
     return data["rates"][to_symbol]

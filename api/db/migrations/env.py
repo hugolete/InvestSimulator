@@ -13,9 +13,12 @@ from api.db.models import Base
 config = context.config
 
 if config.config_file_name is not None:
-    fileConfig(config.config_file_name)
+    fileConfig(config.config_file_name, disable_existing_loggers=False)
 
 target_metadata = Base.metadata
+
+# sqlalchemy.url explicite (api.scripts.migrate, tests) sinon l'URL de l'appli ; la CLI alembic n'est pas affectée
+DB_URL = config.get_main_option("sqlalchemy.url") or SQLALCHEMY_DATABASE_URL
 
 
 def _sqlite_affinity(type_name: str) -> str:
@@ -55,7 +58,7 @@ def compare_type(context, inspected_column, metadata_column, inspected_type, met
 def run_migrations_offline() -> None:
     """Generate the SQL without connecting (alembic upgrade --sql)."""
     context.configure(
-        url=SQLALCHEMY_DATABASE_URL,
+        url=DB_URL,
         target_metadata=target_metadata,
         literal_binds=True,
         dialect_opts={"paramstyle": "named"},
@@ -69,7 +72,7 @@ def run_migrations_offline() -> None:
 
 def run_migrations_online() -> None:
     """Run the migrations against the database."""
-    connectable = create_engine(SQLALCHEMY_DATABASE_URL, poolclass=pool.NullPool)
+    connectable = create_engine(DB_URL, poolclass=pool.NullPool)
 
     with connectable.connect() as connection:
         context.configure(

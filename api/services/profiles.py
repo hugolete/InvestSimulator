@@ -4,6 +4,7 @@ from sqlalchemy.orm import Session
 from fastapi import HTTPException
 from api.db.models import User, Asset, UserAsset, Trade, UserPosition, Order
 from api.services.prices import get_prix
+from api.services.taxes import delete_user_tax_data
 
 
 FAVORITES_DIR = "api/data/favorites"
@@ -79,7 +80,7 @@ def create_profile(name: str, db: Session):
         raise HTTPException(status_code=500, detail="Monnaie USD absente de la base")
 
     try:
-        new_user = User(name=name)
+        new_user = User(name=name, tax_regime="BE")  # taxé par défaut (décision 1 du plan)
         db.add(new_user)
         db.flush()  # attribue new_user.id sans commit
 
@@ -122,7 +123,9 @@ def delete_profile(user_id: int, db: Session):
     if not user:
         raise HTTPException(status_code=404, detail="Profil introuvable")
 
-    # suppression des données liées
+    # suppression des données liées (taxes incluses, dans le même commit : sinon un nouveau profil
+    # qui réutilise l'id hériterait des taxes dues et des lots FIFO du profil supprimé)
+    delete_user_tax_data(db, user_id)
     db.query(UserAsset).filter(UserAsset.user_id == user.id).delete()
     db.query(Trade).filter(Trade.user_id == user_id).delete()
     db.query(UserPosition).filter(UserPosition.user_id == user_id).delete()
