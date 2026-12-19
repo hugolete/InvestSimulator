@@ -41,12 +41,14 @@ app.add_middleware(
 )
 
 stock_price_cache = {}
+stock_price_cache_time = None  # heure (time.monotonic) du dernier rafraîchissement, None tant qu'il n'a pas eu lieu
 percentage_cache = {}
 
 
 def refresh_stock_prices(symbols):
-    global stock_price_cache, percentage_cache
+    global stock_price_cache, stock_price_cache_time, percentage_cache
     stock_price_cache = get_stock_prices(symbols)
+    stock_price_cache_time = time.monotonic()
 
     with SessionLocal() as db:
         try:

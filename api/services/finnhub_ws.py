@@ -1,6 +1,7 @@
 import asyncio
 import json
 import os
+import time
 import pandas as pd
 from datetime import datetime, timedelta, timezone
 import requests
@@ -14,8 +15,26 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-# Cache global des prix (comme pour Binance)
+# Cache global des prix reçus par le WS Finnhub (comme pour Binance), avec l'heure de réception (time.monotonic)
 prices = {}
+price_times = {}
+
+# Prix récupérés en direct sur yfinance (ticker absent du cache) : {symbole: (prix, heure)}, gardés séparés du WS
+direct_prices = {}
+
+# Âge max d'un prix Finnhub : au-delà (WS coupé, marché fermé) on passe au cache yfinance
+FINNHUB_MAX_AGE = 180
+
+# Âge max du cache yfinance de api.main : rafraîchi toutes les 90s, + la durée du téléchargement (marge)
+STOCK_CACHE_MAX_AGE = 180
+
+# Durée de vie d'un prix yfinance direct : évite de redemander le même ticker à chaque appel
+DIRECT_PRICE_TTL = 60
+
+
+def is_fresh(timestamp, max_age):
+    """Vrai si l'heure (time.monotonic) date de moins de max_age secondes."""
+    return timestamp is not None and time.monotonic() - timestamp <= max_age
 
 
 async def start_finnhub_ws():
@@ -40,6 +59,7 @@ async def start_finnhub_ws():
                     symbol = d["s"]
                     price = float(d["p"])
                     prices[symbol] = price
+                    price_times[symbol] = time.monotonic()
 
 
 async def restart_finnhub_ws():
@@ -65,48 +85,30 @@ def run_finnhub_ws():
 
 
 def get_stock_price(symbol: str):
-    if symbol in prices:
+    """Prix d'une action / ETF : prix Finnhub récent -> cache yfinance (~90s) -> requête yfinance directe."""
+    # 1. Prix du WS Finnhub, seulement s'il est récent (sinon un WS coupé figerait le prix)
+    if symbol in prices and is_fresh(price_times.get(symbol), FINNHUB_MAX_AGE):
         return prices[symbol]
-    
-    """print("Requête finnhub")
-    token = os.getenv("FINNHUB_TOKEN")
-    r = requests.get(f"https://finnhub.io/api/v1/quote?symbol={symbol}&token={token}")
 
-    if r.ok:
-        data = r.json()
-        return data.get("c")  # dernier prix"""
+    # 2. Cache yfinance rafraîchi par stock_price_loop (api.main), s'il n'est pas périmé
+    import api.main as main
 
-    # 1. Check du cache
-    from api.main import stock_price_cache
+    cached = main.stock_price_cache.get(symbol)
 
-    if symbol in stock_price_cache and stock_price_cache[symbol]:
-        return stock_price_cache[symbol]
+    if cached and is_fresh(main.stock_price_cache_time, STOCK_CACHE_MAX_AGE):
+        return cached
 
-    # 2. Fallback yfinance
-    """try:
-        ticker_yahoo = yf.Ticker(symbol)
-        data = ticker_yahoo.history(period="1d", interval="1m")
+    # 3. Requête yfinance directe (cache pas encore chargé au démarrage, ou ticker absent)
+    direct = direct_prices.get(symbol)
 
-        if data.empty:
-            print(f"⚠️  {symbol}: Pas de données yfinance")
-            return None
-
-        last_quote = float(data['Close'].iloc[-1])
-        print(f"✅ {symbol}: ${last_quote}")
-
-        # Optionnel: ajouter au cache
-        prices[symbol] = last_quote
-
-        return last_quote
-
-    except Exception as e:
-        print(f"❌ {symbol}: Erreur - {e}")
-        return None"""
+    if direct and is_fresh(direct[1], DIRECT_PRICE_TTL):
+        return direct[0]
 
     last_quote = last_close(get_history(symbol, period="1d", interval="1m"))
 
+    # Gardé à part : jamais dans prices, sinon il passerait pour un prix Finnhub
     if last_quote is not None:
-        prices[symbol] = last_quote
+        direct_prices[symbol] = (last_quote, time.monotonic())
 
     return last_quote
 

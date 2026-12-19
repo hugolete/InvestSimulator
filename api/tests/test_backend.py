@@ -831,15 +831,135 @@ class TestRegressions:
 
     def test_stock_price_uses_cache_first(self):
         """Régression : get_stock_price doit utiliser le cache avant yfinance"""
+        import time
         from api.services import finnhub_ws
-        finnhub_ws.prices["AAPL"] = 255.89
 
-        with patch("api.services.yahoo.fetch_history") as mock_yf:
-            from api.services.finnhub_ws import get_stock_price
-            result = get_stock_price("AAPL")
+        with patch.dict(finnhub_ws.prices, {"AAPL": 255.89}), \
+             patch.dict(finnhub_ws.price_times, {"AAPL": time.monotonic()}), \
+             patch("api.services.yahoo.fetch_history") as mock_yf:
+            result = finnhub_ws.get_stock_price("AAPL")
 
             assert result == 255.89
             mock_yf.assert_not_called()  # yfinance ne doit PAS être appelé
+
+
+# ─────────────────────────────────────────────
+# Tests : get_stock_price - ordre des sources
+# (prix Finnhub récent -> cache yfinance ~90s -> requête yfinance directe)
+# ─────────────────────────────────────────────
+class TestStockPriceSources:
+    def _patch_sources(self, finnhub=None, finnhub_age=None, cache=None, cache_age=None, direct=None):
+        """Remplace les trois sources par des valeurs de test (âges en secondes, None = jamais reçu)."""
+        import time
+        from contextlib import ExitStack
+        from api.services import finnhub_ws
+
+        now = time.monotonic()
+        stack = ExitStack()
+        stack.enter_context(patch.dict(finnhub_ws.prices, finnhub or {}, clear=True))
+        stack.enter_context(patch.dict(finnhub_ws.price_times,
+                                       {s: now - finnhub_age for s in (finnhub or {})} if finnhub_age is not None else {},
+                                       clear=True))
+        stack.enter_context(patch.dict(finnhub_ws.direct_prices, direct or {}, clear=True))
+        stack.enter_context(patch("api.main.stock_price_cache", cache or {}))
+        stack.enter_context(patch("api.main.stock_price_cache_time", now - cache_age if cache_age is not None else None))
+
+        return stack
+
+    def _yf_returning(self, close):
+        import pandas as pd
+        df = pd.DataFrame({"Close": [close]}) if close is not None else pd.DataFrame()
+
+        return patch("api.services.yahoo.fetch_history", return_value=df)
+
+    def test_fresh_finnhub_price_wins_over_cache(self):
+        from api.services.finnhub_ws import get_stock_price
+
+        with self._patch_sources(finnhub={"AAPL": 200.0}, finnhub_age=5, cache={"AAPL": 199.0}, cache_age=5), \
+             self._yf_returning(198.0) as mock_yf:
+            assert get_stock_price("AAPL") == 200.0
+            mock_yf.assert_not_called()
+
+    def test_stale_finnhub_price_falls_back_to_cache(self):
+        """WS coupé depuis longtemps : son dernier prix ne doit plus passer avant le cache yfinance"""
+        from api.services.finnhub_ws import get_stock_price, FINNHUB_MAX_AGE
+
+        with self._patch_sources(finnhub={"AAPL": 150.0}, finnhub_age=FINNHUB_MAX_AGE + 60, cache={"AAPL": 199.0}, cache_age=5), \
+             self._yf_returning(198.0) as mock_yf:
+            assert get_stock_price("AAPL") == 199.0
+            mock_yf.assert_not_called()
+
+    def test_finnhub_price_without_timestamp_is_not_trusted(self):
+        from api.services.finnhub_ws import get_stock_price
+
+        with self._patch_sources(finnhub={"AAPL": 150.0}, cache={"AAPL": 199.0}, cache_age=5), \
+             self._yf_returning(198.0):
+            assert get_stock_price("AAPL") == 199.0
+
+    def test_stale_cache_falls_back_to_direct_yfinance(self):
+        """Boucle de rafraîchissement arrêtée : le cache périmé n'est plus utilisé"""
+        from api.services.finnhub_ws import get_stock_price, STOCK_CACHE_MAX_AGE
+
+        with self._patch_sources(cache={"AAPL": 199.0}, cache_age=STOCK_CACHE_MAX_AGE + 60), \
+             self._yf_returning(198.0) as mock_yf:
+            assert get_stock_price("AAPL") == 198.0
+            mock_yf.assert_called_once()
+
+    def test_cache_not_loaded_yet_uses_direct_yfinance(self):
+        """Démarrage : cache vide, jamais rafraîchi -> requête directe"""
+        from api.services.finnhub_ws import get_stock_price
+
+        with self._patch_sources(), self._yf_returning(198.0) as mock_yf:
+            assert get_stock_price("AAPL") == 198.0
+            mock_yf.assert_called_once()
+
+    def test_none_in_cache_uses_direct_yfinance(self):
+        from api.services.finnhub_ws import get_stock_price
+
+        with self._patch_sources(cache={"AAPL": None}, cache_age=5), self._yf_returning(198.0):
+            assert get_stock_price("AAPL") == 198.0
+
+    def test_direct_price_is_not_stored_as_finnhub_price(self):
+        """Régression : le prix yfinance direct restait dans prices et passait pour un prix Finnhub, figé à vie"""
+        from api.services import finnhub_ws
+
+        with self._patch_sources(), self._yf_returning(198.0):
+            finnhub_ws.get_stock_price("AAPL")
+
+            assert "AAPL" not in finnhub_ws.prices
+            assert finnhub_ws.direct_prices["AAPL"][0] == 198.0
+
+    def test_direct_price_reused_within_ttl(self):
+        import time
+        from api.services.finnhub_ws import get_stock_price
+
+        with self._patch_sources(direct={"AAPL": (197.0, time.monotonic())}), self._yf_returning(198.0) as mock_yf:
+            assert get_stock_price("AAPL") == 197.0
+            mock_yf.assert_not_called()
+
+    def test_direct_price_refetched_after_ttl(self):
+        import time
+        from api.services.finnhub_ws import get_stock_price, DIRECT_PRICE_TTL
+
+        old = time.monotonic() - DIRECT_PRICE_TTL - 10
+
+        with self._patch_sources(direct={"AAPL": (197.0, old)}), self._yf_returning(198.0) as mock_yf:
+            assert get_stock_price("AAPL") == 198.0
+            mock_yf.assert_called_once()
+
+    def test_cache_refresh_records_time(self):
+        """refresh_stock_prices date le cache : sans ça, get_stock_price le croirait jamais chargé"""
+        import api.main as main
+
+        with patch("api.main.get_stock_prices", return_value={"AAPL": 199.0}), \
+             patch("api.main.calculate_percentage_bulk", return_value=[]), \
+             patch("api.main.stock_price_cache", {}), \
+             patch("api.main.stock_price_cache_time", None), \
+             patch("api.main.percentage_cache", {}):
+            main.refresh_stock_prices(["AAPL"])
+
+            assert main.stock_price_cache == {"AAPL": 199.0}
+            assert main.stock_price_cache_time is not None
 
 
 # ─────────────────────────────────────────────
