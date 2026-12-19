@@ -70,8 +70,13 @@ def buy_asset(user,asset,amount_fiat:float,currency:str,comment:str,db:Session):
     if currency_user is None:
         raise HTTPException(status_code=400, detail="Monnaie inexistante")
 
-    if not currency_user or currency_user.quantity < amount_fiat:
+    if not currency_user or amount_fiat > currency_user.quantity + QUANTITY_EPSILON:
         raise HTTPException(status_code=400,detail="Fonds insuffisants pour acheter")
+
+    # Montant arrondi un poil au-dessus du solde (bouton "Max" : floor à 8 décimales puis /1e8 peut
+    # remonter de ~1e-11) : on dépense exactement la totalité, comme pour la vente
+    if amount_fiat > currency_user.quantity:
+        amount_fiat = currency_user.quantity
 
     if user is None or asset is None:
         raise HTTPException(status_code=400, detail="Utilisateur ou asset inexistant")

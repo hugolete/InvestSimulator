@@ -1,4 +1,5 @@
 """Corrections de la revue des commits taxes : verrous SQLite, repli du taux, lots, fuseau, EUR, arrondis."""
+import math
 import threading
 import time
 from datetime import datetime, timezone
@@ -302,6 +303,40 @@ def test_unsupported_trade_currency_is_refused(test_db):
             buy_asset(user, asset(s), 0.5, "BTC", "test", s)
 
         assert exc.value.status_code == 400
+
+
+# ---------------------------------------------------------------------------
+# Bouton "Max" : Math.floor(solde * 1e8) / 1e8 peut dépasser le solde de ~1e-11
+# ---------------------------------------------------------------------------
+
+def test_buy_max_slightly_above_balance_spends_exactly_the_balance(test_db):
+    from api.tests.test_tax_lots import cash_of
+
+    balance = 374726.43112829997
+    sent = math.floor(balance * 1e8) / 1e8  # ce qu'envoie handleSetMax
+
+    assert sent > balance  # le cas réel à couvrir
+
+    with test_db() as s:
+        user = make_user(s, cash=balance)
+        qty, _ = buy(s, user, sent, price=1.0)
+
+        assert cash_of(s, user) == 0.0
+        assert qty == pytest.approx(balance)
+        assert s.query(TaxLot).filter_by(user_id=user.id).one().qty_initial == balance
+
+
+def test_buy_above_balance_beyond_tolerance_is_refused(test_db):
+    from api.tests.test_tax_lots import cash_of
+
+    with test_db() as s:
+        user = make_user(s, cash=100.0)
+
+        with pytest.raises(HTTPException) as exc:
+            buy(s, user, 100.0 + 1e-6)
+
+        assert exc.value.status_code == 400
+        assert cash_of(s, user) == 100.0
 
 
 # ---------------------------------------------------------------------------
