@@ -1,0 +1,146 @@
+from datetime import date
+
+import pytest
+import requests
+
+from api.services import fx
+
+
+class FakeResponse:
+    def __init__(self, rate=1.1, status_ok=True):
+        self.rate = rate
+        self.status_ok = status_ok
+        self.closed = False
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        self.closed = True
+
+    def raise_for_status(self):
+        if not self.status_ok:
+            raise requests.HTTPError("500")
+
+    def json(self):
+        return {"rates": {"USD": self.rate}}
+
+
+@pytest.fixture(autouse=True)
+def clean_cache():
+    fx._reset_cache()
+    yield
+    fx._reset_cache()
+
+
+@pytest.fixture
+def calls(monkeypatch):
+    """Remplace requests.get ; renvoie la liste des appels et les réponses créées."""
+    state = {"urls": [], "kwargs": [], "responses": [], "queue": []}
+
+    def fake_get(url, **kwargs):
+        state["urls"].append(url)
+        state["kwargs"].append(kwargs)
+        item = state["queue"].pop(0) if state["queue"] else FakeResponse()
+
+        if isinstance(item, Exception):
+            raise item
+
+        state["responses"].append(item)
+
+        return item
+
+    monkeypatch.setattr(fx.requests, "get", fake_get)
+
+    return state
+
+
+def test_latest_success(calls):
+    calls["queue"] = [FakeResponse(1.17)]
+
+    assert fx.get_usd_per_eur() == 1.17
+    assert calls["urls"] == ["https://api.frankfurter.app/latest?from=EUR&to=USD"]
+    assert calls["kwargs"][0]["timeout"] == 5
+
+
+def test_response_closed(calls):
+    fx.get_usd_per_eur()
+
+    assert calls["responses"][0].closed
+
+
+def test_response_closed_on_http_error(calls):
+    calls["queue"] = [FakeResponse(status_ok=False)]
+
+    with pytest.raises(fx.FxRateUnavailable):
+        fx.get_usd_per_eur()
+
+    assert calls["responses"][0].closed
+
+
+def test_latest_cached_one_hour_then_refreshed(calls, monkeypatch):
+    now = [1000.0]
+    monkeypatch.setattr(fx.time, "monotonic", lambda: now[0])
+    calls["queue"] = [FakeResponse(1.10), FakeResponse(1.20)]
+
+    assert fx.get_usd_per_eur() == 1.10
+    now[0] += 3599
+    assert fx.get_usd_per_eur() == 1.10
+    assert len(calls["urls"]) == 1
+
+    now[0] += 2
+    assert fx.get_usd_per_eur() == 1.20
+    assert len(calls["urls"]) == 2
+
+
+def test_timeout_falls_back_to_last_known(calls, monkeypatch, caplog):
+    now = [1000.0]
+    monkeypatch.setattr(fx.time, "monotonic", lambda: now[0])
+    calls["queue"] = [FakeResponse(1.15), requests.Timeout("lent")]
+
+    assert fx.get_usd_per_eur() == 1.15
+    now[0] += 7200
+
+    with caplog.at_level("WARNING"):
+        assert fx.get_usd_per_eur() == 1.15
+
+    assert any("indisponible" in r.getMessage() for r in caplog.records)
+
+
+def test_no_last_known_raises(calls):
+    calls["queue"] = [requests.Timeout("lent")]
+
+    with pytest.raises(fx.FxRateUnavailable):
+        fx.get_usd_per_eur()
+
+
+def test_historical_cached_forever(calls, monkeypatch):
+    now = [1000.0]
+    monkeypatch.setattr(fx.time, "monotonic", lambda: now[0])
+    calls["queue"] = [FakeResponse(1.05)]
+
+    assert fx.get_usd_per_eur(date(2025, 12, 31)) == 1.05
+    now[0] += 10 ** 9
+    assert fx.get_usd_per_eur(date(2025, 12, 31)) == 1.05
+    assert calls["urls"] == ["https://api.frankfurter.app/2025-12-31?from=EUR&to=USD"]
+
+
+def test_historical_failure_falls_back_to_latest_known(calls):
+    calls["queue"] = [FakeResponse(1.12), requests.ConnectionError("down")]
+    fx.get_usd_per_eur()
+
+    assert fx.get_usd_per_eur(date(2024, 1, 2)) == 1.12
+
+
+def test_historical_failure_without_known_raises(calls):
+    calls["queue"] = [requests.ConnectionError("down")]
+
+    with pytest.raises(fx.FxRateUnavailable):
+        fx.get_usd_per_eur(date(2024, 1, 2))
+
+
+def test_invalid_rate_rejected(calls):
+    calls["queue"] = [FakeResponse(0)]
+
+    with pytest.raises(fx.FxRateUnavailable):
+        fx.get_usd_per_eur()

@@ -50,6 +50,27 @@ def isolate_favorites(tmp_path, monkeypatch):
     yield favorites_dir
 
 
+FAKE_USD_PER_EUR = 1.10
+
+
+@pytest.fixture(autouse=True)
+def fake_fx_rate(request, monkeypatch):
+    """Taux EUR/USD fixe pour tous les tests : jamais d'appel réseau à Frankfurter.
+
+    Sauf test_fx.py, qui teste le vrai module (avec requests.get mocké).
+    """
+    from api.services import fx
+
+    if request.module.__name__.endswith("test_fx"):
+        yield None
+
+        return
+
+    monkeypatch.setattr(fx, "get_usd_per_eur", lambda at=None: FAKE_USD_PER_EUR)
+
+    yield FAKE_USD_PER_EUR
+
+
 @pytest.fixture
 def test_db():
     """Base en mémoire remise à zéro pour chaque test, avec USD (id 4), BTC et AAPL."""
