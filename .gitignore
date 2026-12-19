@@ -1,5 +1,7 @@
 .env
 .venv
+venv
+api/data/
 api/db/invest_simulator.db
 # Any SQLite database or backup (e.g. a copy of the VPS database in the project root)
 *.db
