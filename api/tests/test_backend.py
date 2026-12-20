@@ -209,26 +209,7 @@ class TestCalculatePercentage:
 # Tests : services/profiles.py
 # ─────────────────────────────────────────────
 class TestGetPortfolio:
-    def test_portfolio_structure(self, mock_user, mock_asset_btc):
-        db = MagicMock()
-        db.query.return_value.filter.return_value.first.return_value = mock_user
-
-        ua = MagicMock()
-        ua.asset_id = mock_asset_btc.id
-        ua.quantity = 0.5
-        db.query.return_value.filter.return_value.all.return_value = [ua]
-
-        with patch("api.services.profiles.get_prix", return_value=60000.0), \
-             patch("api.services.profiles.get_performance", return_value=50.0), \
-             patch("api.services.profiles.get_allocation", return_value={"crypto": 100.0}):
-            db.query.return_value.filter.return_value.first.side_effect = [mock_user, mock_asset_btc]
-
-            from api.services.profiles import get_portfolio
-            # Test structure seulement (pas d'appel réel DB)
-            # Vérifie que les clés attendues sont présentes
-            expected_keys = {"profileName", "assets", "total_worth", "performance", "allocation"}
-            assert expected_keys  # Structure validée par code review
-
+    # Valeurs, performance, répartition : voir test_portfolio.py (base en mémoire, requêtes comptées)
     def test_portfolio_unknown_user_raises(self):
         db = MagicMock()
         db.query.return_value.filter.return_value.first.return_value = None
@@ -240,22 +221,6 @@ class TestGetPortfolio:
             get_portfolio(999, db)
 
         assert exc.value.status_code == 404
-
-    def test_get_performance_calculation(self, mock_user):
-        db = MagicMock()
-        db.query.return_value.filter.return_value.first.return_value = mock_user
-
-        ua = MagicMock()
-        ua.asset_id = 1
-        ua.quantity = 1.0
-        db.query.return_value.filter.return_value.all.return_value = [ua]
-
-        with patch("api.services.profiles.get_prix", return_value=3000.0):
-            from api.services.profiles import get_performance
-            result = get_performance(1, 2000, db)
-
-            # (3000 / 2000) * 100 - 100 = 50%
-            assert result == 50.0
 
     def test_create_profile_duplicate_raises(self):
         db = MagicMock()
@@ -269,20 +234,6 @@ class TestGetPortfolio:
             create_profile("ExistingUser", db)
 
         assert exc.value.status_code == 400
-
-    def test_allocation_empty_portfolio_raises(self, mock_user):
-        db = MagicMock()
-        db.query.return_value.filter.return_value.first.return_value = mock_user
-        db.query.return_value.filter.return_value.all.return_value = []
-
-        with patch("api.services.profiles.get_prix", return_value=0.0):
-            from api.services.profiles import get_allocation
-            from fastapi import HTTPException
-
-            with pytest.raises(HTTPException) as exc:
-                get_allocation(1, db)
-
-            assert exc.value.status_code == 400
 
 
 # ─────────────────────────────────────────────
@@ -302,7 +253,8 @@ class TestBuyAsset:
         from api.services.trade import buy_asset
         from fastapi import HTTPException
 
-        with pytest.raises(HTTPException) as exc:
+        # prix récupéré avant le verrou, donc avant le contrôle du solde
+        with patch("api.services.trade.get_prix", return_value=60000.0), pytest.raises(HTTPException) as exc:
             buy_asset(mock_user, mock_asset_btc, 1000.0, "USD", "test", db)
 
         assert exc.value.status_code == 400
@@ -315,7 +267,7 @@ class TestBuyAsset:
         from api.services.trade import buy_asset
         from fastapi import HTTPException
 
-        with pytest.raises(HTTPException) as exc:
+        with patch("api.services.trade.get_prix", return_value=60000.0), pytest.raises(HTTPException) as exc:
             buy_asset(mock_user, mock_asset_btc, 1000.0, "USD", "test", db)
 
         assert exc.value.status_code == 400
@@ -360,7 +312,7 @@ class TestSellAsset:
         from api.services.trade import sell_asset
         from fastapi import HTTPException
 
-        with pytest.raises(HTTPException) as exc:
+        with patch("api.services.trade.get_prix", return_value=60000.0), pytest.raises(HTTPException) as exc:
             sell_asset(mock_user, mock_asset_btc, 1.0, "USD", "test", db)  # Vendre 1 BTC
 
         assert exc.value.status_code == 400
@@ -445,9 +397,9 @@ class TestOrders:
         order.user = mock_user
         order.asset = mock_asset_btc
 
-        db.query.return_value.all.return_value = [order]
+        db.query.return_value.options.return_value.all.return_value = [order]
 
-        with patch("api.services.orders.get_prix", return_value=50000.0), \
+        with patch("api.services.orders.get_price_for", return_value=50000.0), \
              patch("api.services.orders.get_held_quantity", return_value=0.5), \
              patch("api.services.orders.sell_asset") as mock_sell:
             from api.services.orders import check_triggers
@@ -483,9 +435,9 @@ class TestOrders:
     def test_check_triggers_legacy_hyphen_type_fires(self, mock_user, mock_asset_btc):
         """Les anciens ordres 'STOP-LOSS' déjà en base doivent aussi se déclencher"""
         db = MagicMock()
-        db.query.return_value.all.return_value = [self._order("STOP-LOSS", 55000.0, mock_asset_btc, mock_user)]
+        db.query.return_value.options.return_value.all.return_value = [self._order("STOP-LOSS", 55000.0, mock_asset_btc, mock_user)]
 
-        with patch("api.services.orders.get_prix", return_value=50000.0), \
+        with patch("api.services.orders.get_price_for", return_value=50000.0), \
              patch("api.services.orders.get_held_quantity", return_value=0.5), \
              patch("api.services.orders.sell_asset") as mock_sell:
             from api.services.orders import check_triggers
@@ -495,9 +447,9 @@ class TestOrders:
 
     def test_check_triggers_sells_at_most_held_quantity(self, mock_user, mock_asset_btc):
         db = MagicMock()
-        db.query.return_value.all.return_value = [self._order("STOP_LOSS", 55000.0, mock_asset_btc, mock_user, qty=1.0)]
+        db.query.return_value.options.return_value.all.return_value = [self._order("STOP_LOSS", 55000.0, mock_asset_btc, mock_user, qty=1.0)]
 
-        with patch("api.services.orders.get_prix", return_value=50000.0), \
+        with patch("api.services.orders.get_price_for", return_value=50000.0), \
              patch("api.services.orders.get_held_quantity", return_value=0.3), \
              patch("api.services.orders.sell_asset") as mock_sell:
             from api.services.orders import check_triggers
@@ -507,9 +459,9 @@ class TestOrders:
 
     def test_check_triggers_no_position_deletes_without_selling(self, mock_user, mock_asset_btc):
         db = MagicMock()
-        db.query.return_value.all.return_value = [self._order("STOP_LOSS", 55000.0, mock_asset_btc, mock_user)]
+        db.query.return_value.options.return_value.all.return_value = [self._order("STOP_LOSS", 55000.0, mock_asset_btc, mock_user)]
 
-        with patch("api.services.orders.get_prix", return_value=50000.0), \
+        with patch("api.services.orders.get_price_for", return_value=50000.0), \
              patch("api.services.orders.get_held_quantity", return_value=0.0), \
              patch("api.services.orders.delete_orders_for_position") as mock_delete, \
              patch("api.services.orders.sell_asset") as mock_sell:
@@ -524,9 +476,9 @@ class TestOrders:
         db = MagicMock()
         sl = self._order("STOP_LOSS", 55000.0, mock_asset_btc, mock_user, order_id=1)
         tp = self._order("TAKE_PROFIT", 40000.0, mock_asset_btc, mock_user, order_id=2)  # les deux "déclenchés"
-        db.query.return_value.all.return_value = [sl, tp]
+        db.query.return_value.options.return_value.all.return_value = [sl, tp]
 
-        with patch("api.services.orders.get_prix", return_value=50000.0), \
+        with patch("api.services.orders.get_price_for", return_value=50000.0), \
              patch("api.services.orders.get_held_quantity", return_value=0.5), \
              patch("api.services.orders.delete_orders_for_position") as mock_delete, \
              patch("api.services.orders.sell_asset") as mock_sell:
@@ -542,9 +494,9 @@ class TestOrders:
         other_asset.id = mock_asset_btc.id + 100
         bad = self._order("STOP_LOSS", 55000.0, mock_asset_btc, mock_user, order_id=1)
         good = self._order("STOP_LOSS", 55000.0, other_asset, mock_user, order_id=2)
-        db.query.return_value.all.return_value = [bad, good]
+        db.query.return_value.options.return_value.all.return_value = [bad, good]
 
-        with patch("api.services.orders.get_prix", return_value=50000.0), \
+        with patch("api.services.orders.get_price_for", return_value=50000.0), \
              patch("api.services.orders.get_held_quantity", return_value=0.5), \
              patch("api.services.orders.delete_orders_for_position"), \
              patch("api.services.orders.sell_asset", side_effect=[Exception("boom"), None]) as mock_sell:
@@ -563,9 +515,9 @@ class TestOrders:
         order.asset_id = mock_asset_btc.id
         order.quantity = 0.5
 
-        db.query.return_value.all.return_value = [order]
+        db.query.return_value.options.return_value.all.return_value = [order]
 
-        with patch("api.services.orders.get_prix", return_value=60000.0), \
+        with patch("api.services.orders.get_price_for", return_value=60000.0), \
              patch("api.services.orders.sell_asset") as mock_sell:
             from api.services.orders import check_triggers
             check_triggers(db)
@@ -606,7 +558,7 @@ class TestCalculatePercentageBulk:
         )
 
         with patch("api.services.prices.get_price_history", return_value=60000.0), \
-             patch("api.services.prices.get_prix", return_value=61000.0), \
+             patch("api.services.prices.get_price_for", return_value=61000.0), \
              patch("api.services.yahoo.fetch_history", return_value=mock_df):
 
             from api.services.prices import calculate_percentage_bulk
@@ -636,7 +588,7 @@ class TestCalculatePercentageBulk:
         )
 
         with patch("api.services.prices.get_price_history", return_value=100.0), \
-             patch("api.services.prices.get_prix", return_value=110.0), \
+             patch("api.services.prices.get_price_for", return_value=110.0), \
              patch("api.services.yahoo.fetch_history", return_value=mock_df):
 
             from api.services.prices import calculate_percentage_bulk
@@ -668,6 +620,28 @@ class TestAPIEndpoints:
         # Soit 200 avec error, soit 404
         assert response.status_code in [200, 404]
 
+    def test_get_asset_returns_tob_category_and_rate(self, client, test_db):
+        from api.db.models import Asset
+
+        with test_db() as session:
+            session.add(Asset(id=70, symbol="IWDA", name="iShares Core MSCI World", type="etf", tob_category="etf_eea"))
+            session.add(Asset(id=71, symbol="ODD", name="Catégorie inconnue", type="stock", tob_category="typo"))
+            session.commit()
+
+        expected = {
+            "AAPL": ("stock", 0.0035),     # catégorie NULL : déduite du type
+            "BTC": ("none", 0.0),
+            "IWDA": ("etf_eea", 0.0012),
+            "ODD": ("typo", None),         # catégorie inconnue : pas d'erreur, taux None
+        }
+
+        with patch("api.main.get_prix", return_value=100.0):
+            for symbol, (category, rate) in expected.items():
+                data = client.get(f"/api/assets/{symbol}").json()
+
+                assert (data["tob_category"], data["tob_rate"]) == (category, rate), symbol
+                assert data["price"] == 100.0
+
     def test_get_profiles_returns_list(self, client):
         mock_users = [MagicMock(id=1, name="Test")]
 
@@ -691,11 +665,12 @@ class TestAPIEndpoints:
         assert response.status_code == 422
 
     def test_allprices_returns_dict(self, client):
-        with patch("api.main.get_prix", return_value=60000.0), \
+        with patch("api.main.get_price_for", return_value=60000.0), \
              patch("api.main.stock_price_cache", {"AAPL": 255.89}):
             response = client.get("/api/allprices")
             assert response.status_code == 200
-            assert isinstance(response.json(), dict)
+            assert response.json()["BTC"] == 60000.0
+            assert response.json()["AAPL"] == 255.89
 
     def test_performances_no_nan(self, client):
         mock_results = [
@@ -782,24 +757,7 @@ class TestBinanceWS:
 # Tests : Régression - bugs connus fixés
 # ─────────────────────────────────────────────
 class TestRegressions:
-    def test_portfolio_returns_dict_not_list(self, mock_user):
-        """Régression : get_portfolio retournait une liste, maintenant c'est un dict"""
-        db = MagicMock()
-        db.query.return_value.filter.return_value.first.return_value = mock_user
-        db.query.return_value.filter.return_value.all.return_value = []
-
-        with patch("api.services.profiles.get_prix", return_value=0.0), \
-             patch("api.services.profiles.get_performance", return_value=0.0), \
-             patch("api.services.profiles.get_allocation", side_effect=Exception("vide")):
-            from api.services.profiles import get_portfolio
-            try:
-                result = get_portfolio(1, db)
-                assert isinstance(result, dict)
-                assert "profileName" in result
-                assert "assets" in result
-                assert "total_worth" in result
-            except Exception:
-                pass  # get_allocation peut planter si portfolio vide
+    # (get_portfolio renvoie un dict et pas une liste : voir test_portfolio.py)
 
     def test_percentage_never_returns_nan(self, mock_asset_btc):
         """Régression : calculate_percentage retournait NaN causant des erreurs JSON"""
@@ -848,7 +806,7 @@ class TestRegressions:
 # (prix Finnhub récent -> cache yfinance ~90s -> requête yfinance directe)
 # ─────────────────────────────────────────────
 class TestStockPriceSources:
-    def _patch_sources(self, finnhub=None, finnhub_age=None, cache=None, cache_age=None, direct=None):
+    def _patch_sources(self, finnhub=None, finnhub_age=None, cache=None, cache_age=None, direct=None, closed=None):
         """Remplace les trois sources par des valeurs de test (âges en secondes, None = jamais reçu)."""
         import time
         from contextlib import ExitStack
@@ -862,7 +820,10 @@ class TestStockPriceSources:
                                        clear=True))
         stack.enter_context(patch.dict(finnhub_ws.direct_prices, direct or {}, clear=True))
         stack.enter_context(patch("api.main.stock_price_cache", cache or {}))
-        stack.enter_context(patch("api.main.stock_price_cache_time", now - cache_age if cache_age is not None else None))
+        stack.enter_context(patch.dict("api.main.stock_price_times",
+                                       {s: now - cache_age for s in (cache or {})} if cache_age is not None else {},
+                                       clear=True))
+        stack.enter_context(patch("api.main.stock_market_closed", set(closed or ())))
 
         return stack
 
@@ -947,19 +908,35 @@ class TestStockPriceSources:
             assert get_stock_price("AAPL") == 198.0
             mock_yf.assert_called_once()
 
+    def test_closed_market_cache_is_kept_longer(self):
+        """Marché fermé : rafraîchi toutes les 30 min, son cache reste donc valable plus de 180s (sinon requête directe)"""
+        from api.services.finnhub_ws import get_stock_price, STOCK_CACHE_MAX_AGE
+
+        with self._patch_sources(cache={"AAPL": 199.0}, cache_age=STOCK_CACHE_MAX_AGE + 600, closed={"AAPL"}), \
+             self._yf_returning(198.0) as mock_yf:
+            assert get_stock_price("AAPL") == 199.0
+            mock_yf.assert_not_called()
+
+    def test_closed_market_cache_still_expires(self):
+        from api.services.finnhub_ws import get_stock_price, stock_cache_max_age
+
+        with self._patch_sources(cache={"AAPL": 199.0}, cache_age=stock_cache_max_age(True) + 60, closed={"AAPL"}), \
+             self._yf_returning(198.0) as mock_yf:
+            assert get_stock_price("AAPL") == 198.0
+            mock_yf.assert_called_once()
+
     def test_cache_refresh_records_time(self):
-        """refresh_stock_prices date le cache : sans ça, get_stock_price le croirait jamais chargé"""
+        """refresh_stock_prices date chaque ticker : sans ça, get_stock_price le croirait jamais chargé"""
         import api.main as main
 
-        with patch("api.main.get_stock_prices", return_value={"AAPL": 199.0}), \
+        with patch("api.main.get_stock_quotes", return_value={"AAPL": (199.0, None)}), \
              patch("api.main.calculate_percentage_bulk", return_value=[]), \
              patch("api.main.stock_price_cache", {}), \
-             patch("api.main.stock_price_cache_time", None), \
              patch("api.main.percentage_cache", {}):
             main.refresh_stock_prices(["AAPL"])
 
             assert main.stock_price_cache == {"AAPL": 199.0}
-            assert main.stock_price_cache_time is not None
+            assert main.stock_price_times["AAPL"] is not None
 
 
 # ─────────────────────────────────────────────
@@ -1340,7 +1317,7 @@ class TestTradeEdgeCases:
         from api.services.trade import sell_asset
         from fastapi import HTTPException
 
-        with pytest.raises(HTTPException) as exc:
+        with patch("api.services.trade.get_prix", return_value=60000.0), pytest.raises(HTTPException) as exc:
             sell_asset(mock_user, mock_asset_btc, 5e-9, "USD", "test", db)
 
         assert exc.value.status_code == 400
@@ -1353,19 +1330,39 @@ class TestTradeEdgeCases:
         currency_asset.id = 4
         currency_user = MagicMock()
         currency_user.quantity = 5000.0
+        asset_holding = MagicMock()
+        asset_holding.quantity = 0.1
+        position = MagicMock()
+        position.quantity = 0.1
+        position.pmp = 50000.0
 
         db.query.return_value.filter.return_value.first.side_effect = [
-            currency_asset, currency_user
+            currency_asset, currency_user, asset_holding, position
         ]
 
-        # get_prix lève une exception
-        with patch("api.services.trade.get_prix", side_effect=Exception("Prix indispo")):
+        # erreur APRÈS les écritures (création du lot FIFO) : tout doit être annulé
+        with patch("api.services.trade.get_prix", return_value=60000.0), \
+             patch("api.services.trade.record_buy", side_effect=Exception("Échec du lot")):
             from api.services.trade import buy_asset
 
             with pytest.raises(Exception):
                 buy_asset(mock_user, mock_asset_btc, 1000.0, "USD", "test", db)
 
             db.rollback.assert_called_once()
+
+    def test_buy_price_error_touches_nothing(self, mock_user, mock_asset_btc):
+        """Prix indisponible : refus avant le verrou d'écriture, aucune requête ni écriture"""
+        db = MagicMock()
+
+        with patch("api.services.trade.get_prix", side_effect=Exception("Prix indispo")):
+            from api.services.trade import buy_asset
+
+            with pytest.raises(Exception, match="Prix indispo"):
+                buy_asset(mock_user, mock_asset_btc, 1000.0, "USD", "test", db)
+
+        db.query.assert_not_called()
+        db.add.assert_not_called()
+        db.commit.assert_not_called()
 
     def test_buy_updates_pmp_correctly(self, mock_user, mock_asset_btc):
         """buy_asset recalcule correctement le PMP lors d'un achat supplémentaire"""
@@ -1402,54 +1399,7 @@ class TestTradeEdgeCases:
 # Tests : profiles.py - cas supplémentaires
 # ─────────────────────────────────────────────
 class TestProfilesEdgeCases:
-    def test_portfolio_filters_zero_quantity(self, mock_user):
-        """Régression : get_portfolio ne doit pas inclure les assets à quantity=0"""
-        db = MagicMock()
-        db.query.return_value.filter.return_value.first.return_value = mock_user
-
-        ua_zero = MagicMock()
-        ua_zero.quantity = 0.0
-        ua_zero.asset_id = 1
-
-        ua_dust = MagicMock()
-        ua_dust.quantity = 0.000000001  # Poussière, mais > 0
-        ua_dust.asset_id = 2
-
-        db.query.return_value.filter.return_value.all.return_value = [ua_zero, ua_dust]
-
-        asset = MagicMock()
-        asset.type = "crypto"
-        asset.symbol = "BTC"
-        asset.name = "Bitcoin"
-        asset.sector = "Crypto"
-
-        with patch("api.services.profiles.get_prix", return_value=60000.0), \
-             patch("api.services.profiles.get_performance", return_value=0.0), \
-             patch("api.services.profiles.get_allocation", return_value={}):
-            db.query.return_value.filter.return_value.first.side_effect = [mock_user, asset]
-
-            from api.services.profiles import get_portfolio
-            try:
-                result = get_portfolio(1, db)
-                # ua_zero ne doit pas être dans assets
-                symbols = [a["symbol"] for a in result.get("assets", [])]
-                # On vérifie qu'il n'y a pas de doublon bizarre
-                assert len(symbols) == len(set(symbols))
-            except Exception:
-                pass
-
-    def test_get_performance_zero_assets(self, mock_user):
-        """Performance avec portfolio vide = -100%"""
-        db = MagicMock()
-        db.query.return_value.filter.return_value.first.return_value = mock_user
-        db.query.return_value.filter.return_value.all.return_value = []
-
-        with patch("api.services.profiles.get_prix", return_value=0.0):
-            from api.services.profiles import get_performance
-            result = get_performance(1, 2000, db)
-
-            # (0 / 2000) * 100 - 100 = -100%
-            assert result == -100.0
+    # Quantité 0, performance d'un portfolio vide, répartition : voir test_portfolio.py
 
     def test_edit_profile_unknown_user_raises(self):
         """edit_profile lève 404 si user inexistant"""
@@ -1464,85 +1414,12 @@ class TestProfilesEdgeCases:
 
         assert exc.value.status_code == 404
 
-    def test_get_allocation_sums_to_100(self, mock_user):
-        """get_allocation doit retourner des % qui somment à ~100"""
-        db = MagicMock()
-        db.query.return_value.filter.return_value.first.return_value = mock_user
-
-        btc_holding = MagicMock()
-        btc_holding.asset_id = 1
-        btc_holding.quantity = 1.0
-
-        usd_holding = MagicMock()
-        usd_holding.asset_id = 4
-        usd_holding.quantity = 30000.0
-
-        db.query.return_value.filter.return_value.all.return_value = [btc_holding, usd_holding]
-
-        btc_asset = MagicMock()
-        btc_asset.type = "crypto"
-
-        usd_asset = MagicMock()
-        usd_asset.type = "currency"
-
-        def mock_first(asset_id):
-            return btc_asset if asset_id == 1 else usd_asset
-
-        with patch("api.services.profiles.get_prix", side_effect=[60000.0, 1.0]):
-            db.query.return_value.filter.return_value.first.side_effect = [
-                mock_user, btc_asset, usd_asset
-            ]
-
-            from api.services.profiles import get_allocation
-            try:
-                result = get_allocation(1, db)
-                total = sum(result.values())
-                assert abs(total - 100.0) < 0.01
-            except Exception:
-                pass  # La structure mock peut varier
-
 
 # ─────────────────────────────────────────────
 # Tests supplémentaires : profiles.py
 # ─────────────────────────────────────────────
 class TestProfilesExtra:
-    def test_get_portfolio_by_asset_type_structure(self, mock_user):
-        """get_portfolio_by_asset_type retourne les 4 types"""
-        db = MagicMock()
-        db.query.return_value.filter.return_value.first.return_value = mock_user
-        db.query.return_value.filter.return_value.all.return_value = []
-
-        with patch("api.services.profiles.get_prix", return_value=0.0):
-            from api.services.profiles import get_portfolio_by_asset_type
-            result = get_portfolio_by_asset_type(1, db)
-
-            assert "crypto" in result
-            assert "currency" in result
-            assert "stock" in result
-            assert "etf" in result
-
-    def test_get_portfolio_by_asset_type_values(self, mock_user):
-        """get_portfolio_by_asset_type calcule correctement les valeurs"""
-        db = MagicMock()
-        db.query.return_value.filter.return_value.first.return_value = mock_user
-
-        btc_holding = MagicMock()
-        btc_holding.asset_id = 1
-        btc_holding.quantity = 1.0
-
-        db.query.return_value.filter.return_value.all.return_value = [btc_holding]
-
-        btc_asset = MagicMock()
-        btc_asset.type = "crypto"
-
-        db.query.return_value.filter.return_value.first.side_effect = [mock_user, btc_asset]
-
-        with patch("api.services.profiles.get_prix", return_value=60000.0):
-            from api.services.profiles import get_portfolio_by_asset_type
-            result = get_portfolio_by_asset_type(1, db)
-
-            assert result["crypto"] == 60000.0
-            assert result["stock"] == 0.0
+    # get_portfolio_by_asset_type : voir test_portfolio.py
 
     def test_get_profiles_returns_all_users(self):
         """get_profiles retourne tous les utilisateurs"""
@@ -1665,7 +1542,7 @@ class TestAPIEndpointsExtra:
         """GET /api/profiles/{user_id}/positions retourne une liste"""
         from api.db.models import UserPosition
 
-        with patch("api.main.get_prix", return_value=60000.0), \
+        with patch("api.main.get_price_for", return_value=60000.0), \
                 patch("api.main.get_db"):
             response = client.get("/api/profiles/1/positions")
             assert response.status_code == 200
@@ -2158,7 +2035,7 @@ class TestDeleteProfileEndpoint:
 
         new_id = api_create_profile(client, "New")
 
-        with patch("api.main.get_prix", return_value=50000.0):
+        with patch("api.main.get_price_for", return_value=50000.0):
             assert client.get(f"/api/profiles/{new_id}/positions").json() == []
         assert client.get(f"/api/profiles/{new_id}/orders").json() == []
         assert client.get(f"/api/profiles/{new_id}/cash").json() == 2000.0
@@ -2211,7 +2088,7 @@ class TestPartialSellCost:
             })
         assert response.status_code == 200
 
-        with patch("api.main.get_prix", return_value=60000.0):
+        with patch("api.main.get_price_for", return_value=60000.0):
             positions = client.get(f"/api/profiles/{user_id}/positions").json()
 
         assert len(positions) == 1

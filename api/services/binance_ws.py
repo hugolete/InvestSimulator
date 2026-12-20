@@ -8,6 +8,9 @@ import requests
 
 prices = {}
 
+# Variation sur 24h glissantes (en %), envoyée par Binance avec chaque ticker : {symbole: pourcentage}
+changes = {}
+
 
 async def start_binance_ws():
     # Récupérer tous les symboles crypto depuis la DB (session fermée tout de suite)
@@ -37,12 +40,21 @@ async def run_socket(ts):
             symbol = res['s']
             price = float(res['c'])
             prices[symbol] = price
+
+            # 'P' : variation en % sur 24h glissantes (absent = on garde la dernière valeur connue)
+            if res.get('P') is not None:
+                changes[symbol] = float(res['P'])
             # print(symbol, price) # pour debug
 
 
 # Fonction helper pour récupérer le prix en mémoire
 def get_crypto_price(symbol: str):
     return prices.get(symbol, None)
+
+
+def get_crypto_change(symbol: str):
+    """Variation 24h en % (ex. 'BTCUSDT'), None tant que Binance n'a rien envoyé pour ce symbole."""
+    return changes.get(symbol, None)
 
 
 # Pour lancer le WS

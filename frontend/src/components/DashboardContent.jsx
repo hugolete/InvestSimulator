@@ -1,22 +1,17 @@
 import React, {useEffect, useState} from 'react';
 import PortfolioHeader from './PortfolioHeader';
-import {getAssetDailyPercentages, getAssets} from "../api/assets";
+import {getAssetDailyPercentages} from "../api/assets";
 import {useOutletContext, useNavigate} from "react-router-dom";
 import {TrendingUp, Briefcase, ArrowUpRight, ArrowDownRight} from "lucide-react";
 
+const PERCENTAGES_REFRESH_MS = 60000;
+
 function DashboardContent() {
     // Le profil est chargé (et rafraîchi après chaque trade) par Dashboard, partagé via le contexte
-    const { profileData: profile, allPrices } = useOutletContext();
-    const [allAssets, setAllAssets] = useState([]);
+    // La liste des actifs (actions, ETF, cryptos) est chargée une seule fois par Dashboard
+    const { profileData: profile, allPrices, assets: allAssets = [] } = useOutletContext();
     const [allPercentages, setAllPercentages] = useState({});
     const navigate = useNavigate();
-
-    useEffect(() => {
-        getAssets().then(assetsData => {
-            const filter = assetsData.filter(a => a.type === "stock" || a.type === "etf" || a.type === "crypto");
-            setAllAssets(filter);
-        }).catch(err => console.error("Erreur lors du chargement des actifs:", err));
-    }, []);
 
     useEffect(() => {
         const fetchAllPercentages = () => {
@@ -30,7 +25,8 @@ function DashboardContent() {
         };
 
         fetchAllPercentages();
-        const intervalId = setInterval(fetchAllPercentages, 15000);
+        // Le backend ne recalcule les variations que toutes les 90s : inutile de les redemander plus souvent
+        const intervalId = setInterval(fetchAllPercentages, PERCENTAGES_REFRESH_MS);
         return () => clearInterval(intervalId);
     }, []);
 

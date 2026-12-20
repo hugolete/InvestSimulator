@@ -1,10 +1,12 @@
 import math
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
+from types import SimpleNamespace
 import uvicorn
 from dotenv import load_dotenv
 from fastapi import FastAPI, Depends, HTTPException, Form, Header, Query
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, joinedload
 from api.services.orders import check_triggers, set_protection, delete_order
 from .db.models import Asset, User, Trade, UserPosition, Order
 from .db.db import get_db, engine, SessionLocal
@@ -12,10 +14,11 @@ from .db.schema_check import check_schema_is_current
 from .services import profiles, taxes, tax_views
 from .routes.taxes import router as taxes_router
 from .services.tax_lots import MissingTaxLotError
+from .services.tax_rules_be import tob_rule
 from .services.binance_ws import run_ws
-from .services.finnhub_ws import run_finnhub_ws, get_stock_prices
+from .services.finnhub_ws import run_finnhub_ws, get_stock_quotes, is_market_closed, CLOSED_REFRESH_INTERVAL
 from .services.trade import buy_asset, sell_asset
-from .services.prices import get_prix, get_price_history, calculate_percentage, calculate_percentage_bulk
+from .services.prices import get_prix, get_price_for, get_price_history, calculate_percentage, calculate_percentage_bulk
 from fastapi.middleware.cors import CORSMiddleware
 import os
 import json
@@ -41,18 +44,44 @@ app.add_middleware(
 )
 
 stock_price_cache = {}
-stock_price_cache_time = None  # heure (time.monotonic) du dernier rafraîchissement, None tant qu'il n'a pas eu lieu
+stock_price_times = {}  # {symbole: heure (time.monotonic) de son dernier rafraîchissement}, absent tant qu'il n'a pas eu lieu
+stock_last_bars = {}  # {symbole: heure de sa dernière bougie 1 minute}, sert à détecter le jour de bourse et la fermeture
+stock_market_closed = set()  # tickers dont le marché est fermé : rafraîchis moins souvent (voir symbols_due)
 percentage_cache = {}
 
 
+def symbols_due(symbols, now=None):
+    """Tickers à rafraîchir ce tour : tous ceux dont le marché est ouvert (ou jamais lus), et les marchés fermés
+    seulement toutes les CLOSED_REFRESH_INTERVAL (leurs données ne bougent pas)."""
+    now = time.monotonic() if now is None else now
+
+    return [
+        s for s in symbols
+        if s not in stock_price_times
+        or s not in stock_market_closed
+        or now - stock_price_times[s] >= CLOSED_REFRESH_INTERVAL
+    ]
+
+
 def refresh_stock_prices(symbols):
-    global stock_price_cache, stock_price_cache_time, percentage_cache
-    stock_price_cache = get_stock_prices(symbols)
-    stock_price_cache_time = time.monotonic()
+    global percentage_cache
+    due = symbols_due(symbols)
+    now = time.monotonic()
+
+    if due:
+        for symbol, (price, last_bar) in get_stock_quotes(due).items():
+            stock_price_cache[symbol] = price
+            stock_price_times[symbol] = now
+            stock_last_bars[symbol] = last_bar
+
+            if is_market_closed(last_bar):
+                stock_market_closed.add(symbol)
+            else:
+                stock_market_closed.discard(symbol)
 
     with SessionLocal() as db:
         try:
-            res = calculate_percentage_bulk(db)
+            res = calculate_percentage_bulk(db, stock_last_bars)
             percentage_cache = {item["symbol"]: item["percentage"] for item in res}
         except Exception as e:
             print(f"Erreur cache percentages: {e}")
@@ -122,7 +151,7 @@ def trade_watcher():
 # récup prix d'une crypto
 @app.get("/api/assets/{symbol}")
 def get_asset_price(symbol: str, db: Session = Depends(get_db)):
-    check_triggers(db)
+    # Pas de check_triggers ici : le watcher s'en charge toutes les minutes
     asset = db.query(Asset).filter(Asset.symbol == symbol.upper()).first()
 
     if not asset:
@@ -146,8 +175,22 @@ def get_asset_price(symbol: str, db: Session = Depends(get_db)):
         "name": asset.name,
         "type": asset.type,
         "sector": sector,
-        "price": price
+        "price": price,
+        **tob_fields(asset)
     }
+
+
+def tob_fields(asset) -> dict:
+    """Catégorie et taux de TOB de l'asset, ceux que le simulateur applique à ses trades.
+    Taux None si la catégorie en DB est inconnue : la consultation du prix ne doit pas échouer pour ça."""
+    category = taxes.tob_category_for(asset)
+
+    try:
+        rate = tob_rule(category)["rate"]
+    except ValueError:
+        rate = None
+
+    return {"tob_category": category, "tob_rate": rate}
 
 
 # récup tous les prix en même temps
@@ -159,7 +202,7 @@ def get_assets(db: Session = Depends(get_db)):
     for a in assets:
         if a.type == "crypto":
             sector = "Crypto"
-            price = get_prix(a.id)
+            price = get_price_for(a)
         elif a.type in ["stock", "etf"]:
             sector = "ETF" if a.type == "etf" else a.sector
             price = stock_price_cache.get(a.symbol, 0.0)  # ✅ cache
@@ -186,7 +229,7 @@ def get_all_asset_prices(db: Session = Depends(get_db)):
 
     for a in assets:
         if a.type == "crypto":
-            result[a.symbol] = get_prix(a.id)
+            result[a.symbol] = get_price_for(a)
         elif a.type in ["stock", "etf"]:
             # Utilise le cache, 0.0 si pas encore chargé
             result[a.symbol] = stock_price_cache.get(a.symbol, 0.0)
@@ -204,15 +247,26 @@ def portfolio(user_id: int, db: Session = Depends(get_db)):
 
 # récup historique des trades d'un profil
 @app.get("/api/profiles/{user_id}/history")
-def history(user_id: int, db: Session = Depends(get_db)):
+def history(user_id: int,
+            limit: int | None = Query(None, ge=1, le=500, description="Ne renvoyer que les N derniers trades, du plus récent au plus ancien"),
+            db: Session = Depends(get_db)):
     user = db.query(User).filter(User.id == user_id).first()
-    tradeHistory = db.query(Trade).filter(Trade.user_id == user.id).all()
+
+    if not user:
+        raise HTTPException(status_code=404, detail="Profil introuvable")
+
+    # Trade + Asset en une requête (avant : une requête d'asset par trade)
+    query = db.query(Trade, Asset).join(Asset, Asset.id == Trade.asset_id).filter(Trade.user_id == user.id)
+
+    if limit is None:
+        query = query.order_by(Trade.id)  # tous les trades, du plus ancien au plus récent (ordre historique)
+    else:
+        query = query.order_by(Trade.timestamp.desc(), Trade.id.desc()).limit(limit)
 
     result = []
     tax_by_trade = tax_views.trade_tax_map(db, user.id)
 
-    for trade in tradeHistory:
-        asset = db.query(Asset).filter(Asset.id == trade.asset_id).first()
+    for trade, asset in query.all():
         trade_taxes = tax_by_trade.get(trade.id, {})
 
         result.append({
@@ -241,7 +295,7 @@ def get_assets_daily_percentages(db: Session = Depends(get_db)):
     if percentage_cache:
         return [{"symbol": s, "percentage": p} for s, p in percentage_cache.items()]
 
-    return calculate_percentage_bulk(db)
+    return calculate_percentage_bulk(db, stock_last_bars)
 
 
 @app.get("/api/profiles/{user_id}/allocation")
@@ -391,25 +445,27 @@ def get_history(symbol: str, period: str, db: Session = Depends(get_db)):
     return get_price_history(asset, period)
 
 
-@app.get("/api/prices/history/{symbol}")
-def get_global_history(symbol: str, db: Session = Depends(get_db)):
-    asset = db.query(Asset).filter(Asset.symbol == symbol).first()
+HISTORY_PERIODS = ["1h", "12h", "1d", "1w", "1m", "6m", "1y", "5y"]
 
-    if not asset:
-        raise HTTPException(status_code=404, detail="Asset introuvable")
+# Pool à part pour les périodes en parallèle : get_price_history attend déjà le pool yfinance, et attendre ce pool
+# depuis l'intérieur de lui-même pourrait le bloquer quand il est plein
+_history_pool = ThreadPoolExecutor(max_workers=len(HISTORY_PERIODS), thread_name_prefix="history")
 
-    period_list = ["1h","12h","1d","1w","1m","6m","1y","5y"]
 
+def build_history(asset, periods):
+    """Prix de l'asset il y a chaque période, calculés en parallèle, + son prix actuel ("now")."""
+    # Copie légère : les threads du pool n'ont pas à toucher à l'objet lié à la session de la requête
+    snapshot = SimpleNamespace(id=asset.id, symbol=asset.symbol, type=asset.type)
+    futures = {period: _history_pool.submit(get_price_history, snapshot, period) for period in periods}
     results = {}
 
-    for period in period_list:
+    for period, future in futures.items():
         try:
-            price = get_price_history(asset, period)
-            results[period] = price
+            results[period] = future.result()
         except Exception as e:
             raise HTTPException(status_code=400, detail=f"Echec de la récup de l'historique : {e}")
 
-    results["now"] = get_prix(asset.id)
+    results["now"] = get_price_for(snapshot)
 
     return {
         "symbol": asset.symbol,
@@ -418,16 +474,47 @@ def get_global_history(symbol: str, db: Session = Depends(get_db)):
     }
 
 
+def parse_periods(periods):
+    """Périodes demandées ("1h,1d" -> ["1h", "1d"]) ; toutes si le paramètre est absent, 400 si l'une est inconnue."""
+    if not periods:
+        return HISTORY_PERIODS
+
+    wanted = [p.strip() for p in periods.split(",") if p.strip()]
+    unknown = [p for p in wanted if p not in HISTORY_PERIODS]
+
+    if unknown or not wanted:
+        raise HTTPException(status_code=400, detail=f"Période inconnue : {', '.join(unknown) or periods}")
+
+    return wanted
+
+
+PERIODS_QUERY = Query(None, description="Périodes voulues, séparées par des virgules, ex. 1h,1d (défaut : toutes)")
+
+
+@app.get("/api/prices/history/{symbol}")
+def get_global_history(symbol: str, periods: str | None = PERIODS_QUERY, db: Session = Depends(get_db)):
+    asset = db.query(Asset).filter(Asset.symbol == symbol).first()
+
+    if not asset:
+        raise HTTPException(status_code=404, detail="Asset introuvable")
+
+    return build_history(asset, parse_periods(periods))
+
+
 @app.get("/api/prices/percentage/{symbol}/{period}")
 def get_percentage(symbol: str, period: str, db: Session = Depends(get_db)):
     return calculate_percentage(symbol, period, db)
 
 
 @app.get("/api/prices/percentage/{symbol}")
-def get_all_percentage(symbol: str, db: Session = Depends(get_db)):
+def get_all_percentage(symbol: str, periods: str | None = PERIODS_QUERY, db: Session = Depends(get_db)):
     asset = db.query(Asset).filter(Asset.symbol == symbol).first()
-    global_history = get_global_history(symbol,db)
-    now = get_prix(asset.id)
+
+    if not asset:
+        raise HTTPException(status_code=404, detail="Asset introuvable")
+
+    global_history = build_history(asset, parse_periods(periods))
+    now = global_history["history"]["now"]  # déjà calculé avec l'historique : pas un second get_prix
 
     results = {}
 
@@ -531,12 +618,12 @@ def get_favorites(user_id: int):
 # performance de l'user avec prix moyen
 @app.get("/api/profiles/{user_id}/positions")
 def performance(user_id:int, db: Session = Depends(get_db)):
-    positions = db.query(UserPosition).filter(UserPosition.user_id == user_id).all()
+    positions = db.query(UserPosition).options(joinedload(UserPosition.asset)).filter(UserPosition.user_id == user_id).all()
 
     results = []
 
     for pos in positions:
-        current_price = get_prix(pos.asset_id)
+        current_price = get_price_for(pos.asset)
 
         if current_price:
             current_value = pos.quantity * current_price
@@ -600,7 +687,7 @@ def cancel_order(user_id: int, order_id: int, db: Session = Depends(get_db)):
 
 @app.get("/api/profiles/{user_id}/orders")
 def get_user_orders(user_id: int, db: Session = Depends(get_db)):
-    orders = db.query(Order).filter(Order.user_id == user_id).all()
+    orders = db.query(Order).options(joinedload(Order.asset)).filter(Order.user_id == user_id).all()
 
     results = []
     for order in orders:

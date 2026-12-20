@@ -355,6 +355,8 @@ def get_tax_summary(db: Session, user_id: int, year: int | None = None) -> dict:
     ]
 
     return {
+        # nom du profil : évite au bot un GET /api/profiles/{id} (tous les prix) juste pour l'afficher
+        "profile_name": user.name,
         "tax_regime": user.tax_regime,
         "usd_per_eur_now": rate,
         "cash_usd": round(cash, 2),

@@ -2,8 +2,8 @@ from datetime import datetime, UTC
 from fastapi import HTTPException
 from api.db.db import begin_immediate
 from api.db.models import Order, UserAsset
-from api.services.prices import get_prix
-from sqlalchemy.orm import Session
+from api.services.prices import get_prix, get_price_for
+from sqlalchemy.orm import Session, joinedload
 from api.services.trade import sell_asset, QUANTITY_EPSILON
 
 
@@ -104,8 +104,10 @@ def delete_orders_for_position(db: Session, user_id: int, asset_id: int):
 
 
 def check_triggers(db: Session):
-    orders = db.query(Order).all()
+    # asset et user chargés avec les ordres (une requête, pas deux de plus par ordre)
+    orders = db.query(Order).options(joinedload(Order.asset), joinedload(Order.user)).all()
     handled_positions = set()
+    prices_this_run = {}  # un seul prix par asset et par passage, même si 10 profils ont un ordre dessus
 
     for order in orders:
         position_key = (order.user_id, order.asset_id)
@@ -113,7 +115,10 @@ def check_triggers(db: Session):
             continue  # l'autre ordre de cette position s'est déjà déclenché ce tour-ci
 
         try:
-            current_price = get_prix(order.asset_id)
+            if order.asset_id not in prices_this_run:
+                prices_this_run[order.asset_id] = get_price_for(order.asset)
+
+            current_price = prices_this_run[order.asset_id]
             if not current_price:
                 continue
 

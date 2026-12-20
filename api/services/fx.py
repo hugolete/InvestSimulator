@@ -12,9 +12,10 @@ logger = logging.getLogger(__name__)
 BASE_URL = "https://api.frankfurter.app"
 TIMEOUT_SECONDS = 5
 LATEST_TTL_SECONDS = 3600
+FAILURE_BACKOFF_SECONDS = 60  # après un échec du taux du jour : pas de nouvel appel réseau pendant ce délai
 
 _lock = threading.Lock()
-_latest: dict = {"rate": None, "fetched_at": 0.0}
+_latest: dict = {"rate": None, "fetched_at": 0.0, "failed_at": None}
 _historical: dict[date, float] = {}
 
 
@@ -27,6 +28,7 @@ def _reset_cache() -> None:
     with _lock:
         _latest["rate"] = None
         _latest["fetched_at"] = 0.0
+        _latest["failed_at"] = None
         _historical.clear()
 
 
@@ -78,12 +80,21 @@ def get_usd_per_eur(at: date | None = None, strict: bool = False) -> float:
         if _latest["rate"] is not None and now - _latest["fetched_at"] < LATEST_TTL_SECONDS:
             return _latest["rate"]
 
+        # Frankfurter vient d'échouer : on ne le rappelle pas à chaque requête (chaque appel attendrait le timeout)
+        if _latest["failed_at"] is not None and now - _latest["failed_at"] < FAILURE_BACKOFF_SECONDS:
+            if _latest["rate"] is not None:
+                return _latest["rate"]
+
+            raise FxRateUnavailable("Taux EUR/USD indisponible et aucun taux connu")
+
     try:
         rate = _fetch("latest")
     except Exception as exc:
         logger.warning("Taux EUR/USD indisponible : %s", exc)
 
         with _lock:
+            _latest["failed_at"] = time.monotonic()  # après l'attente : le répit compte depuis la fin de l'échec
+
             if _latest["rate"] is not None:
                 return _latest["rate"]
 
@@ -92,5 +103,6 @@ def get_usd_per_eur(at: date | None = None, strict: bool = False) -> float:
     with _lock:
         _latest["rate"] = rate
         _latest["fetched_at"] = now
+        _latest["failed_at"] = None
 
     return rate

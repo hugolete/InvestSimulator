@@ -241,6 +241,8 @@ async def positions(interaction: discord.Interaction, user_id: int):
 
 # ── /price ────────────────────────────────────────────────────────────────────
 
+PRICE_PERIODS = ["1h", "1d", "1w", "1m"]  # variations affichées (et seules demandées à l'API)
+
 @bot.tree.command(name="price", description="Get the current price of an asset")
 @app_commands.describe(symbol="Asset symbol, e.g. BTC, AAPL")
 async def price(interaction: discord.Interaction, symbol: str):
@@ -252,7 +254,8 @@ async def price(interaction: discord.Interaction, symbol: str):
         return
 
     try:
-        pct_data = await api_get(f"/api/prices/percentage/{symbol.upper()}")
+        # Seules les périodes affichées sont demandées (4 téléchargements au lieu de 8)
+        pct_data = await api_get(f"/api/prices/percentage/{symbol.upper()}", params={"periods": ",".join(PRICE_PERIODS)})
     except Exception:
         pct_data = {}
 
@@ -263,7 +266,7 @@ async def price(interaction: discord.Interaction, symbol: str):
     embed.add_field(name="Price", value=fmt_price(data.get("price")), inline=True)
     embed.add_field(name="Type", value=data.get("type", "?").capitalize(), inline=True)
 
-    for period in ["1h", "1d", "1w", "1m"]:
+    for period in PRICE_PERIODS:
         val = pct_data.get(period)
         if val is not None:
             embed.add_field(
@@ -362,16 +365,16 @@ async def sell(interaction: discord.Interaction, user_id: int, symbol: str, quan
 async def history(interaction: discord.Interaction, user_id: int, limit: app_commands.Range[int, 1, 50] = 10):
     await interaction.response.defer()
     try:
-        data = await api_get(f"/api/profiles/{user_id}/history")
+        # L'API ne renvoie que les `limit` derniers trades, du plus récent au plus ancien (pas tout l'historique)
+        recent = await api_get(f"/api/profiles/{user_id}/history", params={"limit": limit})
     except Exception as e:
         await interaction.followup.send(f"Error: {e}")
         return
 
-    if not data:
+    if not recent:
         await interaction.followup.send("No trade history.")
         return
 
-    recent = data[-limit:][::-1]
     lines = []
     for t in recent:
         side = t.get("side", "?")
@@ -517,12 +520,13 @@ async def set_order(
 async def allprices(interaction: discord.Interaction, filter: str = "all"):
     await interaction.response.defer()
     try:
-        prices = await api_get("/api/allprices")
+        # /api/assets contient déjà symbole, type et prix : inutile d'appeler aussi /api/allprices (mêmes prix)
         assets = await api_get("/api/assets")
     except Exception as e:
         await interaction.followup.send(f"Error: {e}")
         return
 
+    prices = {a["symbol"]: a["price"] for a in assets}
     type_map = {a["symbol"]: a["type"] for a in assets}
 
     if filter != "all":
@@ -715,14 +719,9 @@ def dict_to_embed(spec: dict) -> discord.Embed:
     return embed
 
 
-async def profile_name(user_id: int) -> str:
-    """Nom du profil, ou 'profile N' si l'appel échoue (le nom est cosmétique)."""
-    try:
-        data = await api_get(f"/api/profiles/{user_id}")
-
-        return str(data.get("profileName") or f"profile {user_id}")
-    except Exception:
-        return f"profile {user_id}"
+def profile_name(data: dict, user_id: int) -> str:
+    """Nom du profil inclus dans la réponse de /taxes, ou 'profile N' (ancien backend sans ce champ)."""
+    return str((data or {}).get("profile_name") or f"profile {user_id}")
 
 
 @bot.tree.command(name="taxes", description="Show the Belgian taxes owed by a profile")
@@ -735,7 +734,7 @@ async def taxes(interaction: discord.Interaction, user_id: int, year: int | None
         await interaction.followup.send(f"Error: {e}")
         return
 
-    name = await profile_name(user_id)
+    name = profile_name(data, user_id)
     await interaction.followup.send(embed=dict_to_embed(format_taxes_embed(data, name, year)))
 
 

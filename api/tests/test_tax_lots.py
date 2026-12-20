@@ -517,7 +517,7 @@ def test_triggered_take_profit_on_taxed_profile_books_tob_and_cgt(test_db):
                     trigger_price=400.0, quantity=500.0))
         s.commit()
 
-        with patch("api.services.orders.get_prix", return_value=500.0), \
+        with patch("api.services.orders.get_price_for", return_value=500.0), \
                 patch("api.services.trade.get_prix", return_value=500.0):
             check_triggers(s)
 
@@ -538,7 +538,7 @@ def test_triggered_stop_loss_on_taxed_profile_books_tob_and_a_loss(test_db):
                     trigger_price=95.0, quantity=10.0))
         s.commit()
 
-        with patch("api.services.orders.get_prix", return_value=90.0), \
+        with patch("api.services.orders.get_price_for", return_value=90.0), \
                 patch("api.services.trade.get_prix", return_value=90.0):
             check_triggers(s)
 

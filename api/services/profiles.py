@@ -4,7 +4,7 @@ from sqlalchemy.orm import Session
 from fastapi import HTTPException
 from api.db.db import begin_immediate
 from api.db.models import User, Asset, UserAsset, Trade, UserPosition, Order
-from api.services.prices import get_prix
+from api.services.prices import get_price_for
 from api.services.taxes import delete_user_tax_data
 from api.services.tax_views import portfolio_tax_fields
 
@@ -17,44 +17,76 @@ def favorites_path(user_id: int) -> str:
     return f"{FAVORITES_DIR}/favorites_{user_id}.json"
 
 
+ALLOCATION_TYPES = ("crypto", "currency", "stock", "etf")
+
+
+def holdings_with_prices(db: Session, user_id: int):
+    """Positions détenues (quantité > 0) du profil : [(asset, quantité, valeur)], en UNE requête (jointure UserAsset/Asset).
+
+    Une ligne à quantité 0 vaut 0 : l'ignorer ne change aucun total et évite de chercher son prix."""
+    rows = (
+        db.query(UserAsset, Asset)
+        .join(Asset, Asset.id == UserAsset.asset_id)
+        .filter(UserAsset.user_id == user_id, UserAsset.quantity > 0.0)
+        .all()
+    )
+
+    return [(asset, ua.quantity, ua.quantity * (get_price_for(asset) or 0.0)) for ua, asset in rows]
+
+
+def allocation_from(holdings, total_worth: float):
+    """Répartition en % par type d'asset (crypto, currency, stock, etf). 400 si le portfolio est vide."""
+    if total_worth == 0:
+        raise HTTPException(status_code=400, detail="Erreur : le portfolio est vide")
+
+    by_type = {t: 0 for t in ALLOCATION_TYPES}
+
+    for asset, _, worth in holdings:
+        if asset.type in by_type:  # un autre type (ex. commodity) compte dans le total, sans catégorie à lui
+            by_type[asset.type] += worth
+
+    return {t: by_type[t] / total_worth * 100 for t in ALLOCATION_TYPES}
+
+
+def performance_from(total_worth: float, original_amount: int):
+    return ((total_worth / original_amount) * 100) - 100
+
+
 def get_portfolio(user_id: int, db: Session):
     user = db.query(User).filter(User.id == user_id).first()
     if not user:
         raise HTTPException(status_code=404, detail="Profil introuvable")
 
-    userAssets = db.query(UserAsset).filter(UserAsset.user_id == user_id).all()
-    assets = []
+    # Une seule lecture des positions et des prix, partagée par la valeur, la performance et la répartition
+    holdings = holdings_with_prices(db, user_id)
     total_worth = 0.0
+    assets = []
 
-    for a in userAssets:
-        if a.quantity > 0.0:
-            asset = db.query(Asset).filter(Asset.id == a.asset_id).first()
-            price = get_prix(a.asset_id) or 0.0
-            worth = a.quantity * price
-            total_worth += worth
+    for asset, quantity, worth in holdings:
+        total_worth += worth
 
-            if asset.type == "crypto":
-                sector = "Crypto"
-            elif asset.type == "etf":
-                sector = "ETF"
-            else:
-                sector = asset.sector
+        if asset.type == "crypto":
+            sector = "Crypto"
+        elif asset.type == "etf":
+            sector = "ETF"
+        else:
+            sector = asset.sector
 
-            assets.append({
-                "symbol": asset.symbol,
-                "name": asset.name,
-                "type": asset.type,
-                "sector": sector,
-                "quantity": a.quantity,
-                "worth": worth
-            })
+        assets.append({
+            "symbol": asset.symbol,
+            "name": asset.name,
+            "type": asset.type,
+            "sector": sector,
+            "quantity": quantity,
+            "worth": worth
+        })
 
     return {
         "profileName": user.name,
         "assets": assets,
         "total_worth": total_worth,
-        "performance": get_performance(user_id,2000, db),
-        "allocation": get_allocation(user_id, db),
+        "performance": performance_from(total_worth, 2000),
+        "allocation": allocation_from(holdings, total_worth),
         **portfolio_tax_fields(db, user, total_worth)
     }
 
@@ -153,18 +185,9 @@ def get_performance(user_id:int,original_amount:int,db:Session):
     if not user:
         raise HTTPException(status_code=404, detail="Profil introuvable")
 
-    #original_amount = 50000
-    userAssets = db.query(UserAsset).filter(UserAsset.user_id == user_id).all()
-    total_worth = 0.0
+    total_worth = sum(worth for _, _, worth in holdings_with_prices(db, user_id))
 
-    for a in userAssets:
-        price = get_prix(a.asset_id) or 0.0
-        worth = a.quantity * price
-        total_worth += worth
-
-    perf_pourcentage = ((total_worth / original_amount) * 100) - 100
-
-    return perf_pourcentage
+    return performance_from(total_worth, original_amount)
 
 
 def get_allocation(user_id:int,db:Session):
@@ -172,36 +195,9 @@ def get_allocation(user_id:int,db:Session):
     if not user:
         raise HTTPException(status_code=404, detail="Profil introuvable")
 
-    userAssets = db.query(UserAsset).filter(UserAsset.user_id == user_id).all()
-    portfolio_allocation = {
-        "crypto":0,
-        "currency":0,
-        "stock":0,
-        "etf":0
-    }
-    portfolio_allocation_pct = {}
-    total_worth = 0.0
+    holdings = holdings_with_prices(db, user_id)
 
-    for a in userAssets:
-        asset = db.query(Asset).filter(Asset.id == a.asset_id).first()
-        type = asset.type
-        price = get_prix(a.asset_id) or 0.0
-        worth = a.quantity * price
-        total_worth += worth
-
-        portfolio_allocation[type] += worth
-
-    if total_worth == 0:
-        raise HTTPException(status_code=400, detail="Erreur : le portfolio est vide")
-
-    portfolio_allocation_pct = {
-        "crypto":(portfolio_allocation["crypto"]/total_worth * 100),
-        "currency":(portfolio_allocation["currency"]/total_worth * 100),
-        "stock":(portfolio_allocation["stock"]/total_worth * 100),
-        "etf":(portfolio_allocation["etf"]/total_worth * 100)
-    }
-
-    return portfolio_allocation_pct
+    return allocation_from(holdings, sum(worth for _, _, worth in holdings))
 
 
 def get_portfolio_by_asset_type(user_id:int,db:Session):
@@ -209,21 +205,11 @@ def get_portfolio_by_asset_type(user_id:int,db:Session):
     if not user:
         raise HTTPException(status_code=404, detail="Profil introuvable")
 
-    userAssets = db.query(UserAsset).filter(UserAsset.user_id == user_id).all()
-    portfolio_allocation = {
-        "crypto": 0,
-        "currency": 0,
-        "stock": 0,
-        "etf": 0
-    }
+    portfolio_allocation = {t: 0 for t in ALLOCATION_TYPES}
 
-    for a in userAssets:
-        asset = db.query(Asset).filter(Asset.id == a.asset_id).first()
-        type = asset.type
-        price = get_prix(a.asset_id) or 0.0
-        worth = a.quantity * price
-
-        portfolio_allocation[type] += worth
+    for asset, _, worth in holdings_with_prices(db, user_id):
+        if asset.type in portfolio_allocation:
+            portfolio_allocation[asset.type] += worth
 
     return portfolio_allocation
 

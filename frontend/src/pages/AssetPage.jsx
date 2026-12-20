@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { useParams, useOutletContext } from 'react-router-dom';
-import { buyAsset, fetchAssetData, fetchChartData, sellAsset } from "../api/assets";
+import { buyAsset, fetchAssetData, fetchChartData, getAsset, sellAsset } from "../api/assets";
 import PriceChart from "../components/PriceChart";
 import { getProfileHistory } from "../api/profiles";
 import { TrendingUp, TrendingDown, DollarSign, ArrowUpRight, ArrowDownRight, Info, Wallet, ShieldCheck, X } from "lucide-react";
@@ -88,8 +88,9 @@ export default function AssetPage({ profileId }) {
     useEffect(() => {
         if (!symbol) return;
         const interval = setInterval(() => {
-            fetchAssetData(symbol).then(data => {
-                setAssetDetails(data.asset)
+            // seul le prix courant change : inutile de recharger l'historique
+            getAsset(symbol).then(setAssetDetails).catch(err => {
+                console.error("Erreur lors du rafraîchissement de l'actif:", err);
             })
         }, 30000) // refresh toutes les 30s
         return () => clearInterval(interval)

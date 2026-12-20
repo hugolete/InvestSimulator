@@ -50,6 +50,23 @@ def isolate_favorites(tmp_path, monkeypatch):
     yield favorites_dir
 
 
+@pytest.fixture(autouse=True)
+def isolate_price_caches():
+    """Caches de prix en mémoire (clôtures de la veille, variations Binance, état par ticker) vidés pour CHAQUE test."""
+    import api.main as main
+    from api.services import binance_ws, finnhub_ws, prices
+
+    with patch.dict(prices.prev_close_cache, clear=True), \
+         patch.dict(prices._history_cache, clear=True), \
+         patch.dict(finnhub_ws.direct_prices, clear=True), \
+         patch.dict(binance_ws.changes, clear=True), \
+         patch.dict(binance_ws.prices, clear=True), \
+         patch.dict(main.stock_price_times, clear=True), \
+         patch.dict(main.stock_last_bars, clear=True), \
+         patch.object(main, "stock_market_closed", set()):
+        yield
+
+
 FAKE_USD_PER_EUR = 1.10
 
 

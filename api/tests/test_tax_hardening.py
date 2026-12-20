@@ -376,3 +376,68 @@ def test_events_route_still_accepts_type_query_param(client, test_db):
 
     assert response.status_code == 200
     assert [item["tax_type"] for item in response.json()["items"]] == ["CGT"]
+
+
+# ---------------------------------------------------------------------------
+# Prix récupéré avant le verrou d'écriture (un téléchargement Yahoo ne doit pas bloquer les autres écrivains)
+# ---------------------------------------------------------------------------
+
+def _record_lock_and_price_order(monkeypatch):
+    """Remplace begin_immediate et get_prix de trade.py par des versions qui notent leur ordre d'appel."""
+    from api.services import trade
+
+    calls = []
+    real_begin_immediate = trade.begin_immediate
+
+    def recording_begin_immediate(db):
+        calls.append("lock")
+        real_begin_immediate(db)
+
+    def recording_get_prix(asset_id):
+        calls.append("price")
+        return 100.0
+
+    monkeypatch.setattr(trade, "begin_immediate", recording_begin_immediate)
+    monkeypatch.setattr(trade, "get_prix", recording_get_prix)
+
+    return calls
+
+
+def test_buy_and_sell_fetch_the_price_before_taking_the_write_lock(test_db, monkeypatch):
+    with test_db() as s:
+        user = make_user(s)
+        calls = _record_lock_and_price_order(monkeypatch)
+
+        buy_asset(user, asset(s), 500.0, "USD", "test", s)
+        assert calls == ["price", "lock"]
+
+        calls.clear()
+        sell_asset(user, asset(s), 1.0, "USD", "test", s)
+        assert calls == ["price", "lock"]
+
+
+def test_missing_price_is_refused_without_taking_the_write_lock(test_db, monkeypatch):
+    from api.services import trade
+
+    with test_db() as s:
+        user = make_user(s)
+        calls = _record_lock_and_price_order(monkeypatch)
+        monkeypatch.setattr(trade, "get_prix", lambda asset_id: calls.append("price"))  # prix indisponible -> None
+
+        with pytest.raises(HTTPException) as exc:
+            buy_asset(user, asset(s), 500.0, "USD", "test", s)
+
+        assert exc.value.status_code == 404
+        assert calls == ["price"]
+
+
+def test_unknown_asset_is_refused_before_any_price_fetch(test_db, monkeypatch):
+    with test_db() as s:
+        user = make_user(s)
+        calls = _record_lock_and_price_order(monkeypatch)
+
+        with pytest.raises(HTTPException) as exc:
+            buy_asset(user, None, 500.0, "USD", "test", s)
+
+        assert exc.value.status_code == 400
+        assert calls == []

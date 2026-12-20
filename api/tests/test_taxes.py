@@ -217,3 +217,25 @@ def test_buy_endpoint_exposes_tob_fields(client, test_db):
 
     assert r.json()["outstanding_eur"] == pytest.approx(12.73)
     assert r.json()["by_type"] == {"TOB": pytest.approx(12.73)}
+
+
+def test_taxes_summary_includes_profile_name(client, test_db):
+    """Le bot affiche le nom depuis /taxes, sans recharger tout le portfolio (et tous les prix)."""
+    with test_db() as s:
+        make_user(s, name="alice")
+
+    r = client.get("/api/profiles/1/taxes")
+
+    assert r.status_code == 200
+    assert r.json()["profile_name"] == "alice"
+
+
+def test_get_asset_does_not_run_order_triggers(client, test_db):
+    """GET /api/assets/{symbol} est une lecture : le watcher seul exécute les ordres."""
+    with patch("api.main.check_triggers") as triggers, \
+         patch("api.main.get_prix", return_value=123.0):
+        r = client.get("/api/assets/BTC")
+
+    assert r.status_code == 200
+    assert r.json()["price"] == 123.0
+    triggers.assert_not_called()

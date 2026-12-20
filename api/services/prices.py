@@ -1,48 +1,95 @@
 import math
+import threading
+import time
 from api.db.db import SessionLocal
 from api.db.models import Asset
-from api.services.binance_ws import get_crypto_price, get_binance_history
+from api.services.binance_ws import get_crypto_price, get_crypto_change, get_binance_history
 from api.services.finnhub_ws import get_stock_price, get_stock_history
 from api.services.yahoo import get_histories
 
+# Clôture de la veille des actions/ETF : {symbole: (prix, jour de bourse)} — voir get_previous_closes
+prev_close_cache = {}
+
+
+def get_price_for(asset):
+    """Prix d'un asset déjà chargé (pas de session) : à préférer à get_prix dans les boucles, qui ont déjà l'asset."""
+    price = 0.0
+
+    if asset.type == "crypto":
+        new_symbol = asset.symbol + "USDT"  # rajout du USDT pour la rech binance
+        price = get_crypto_price(new_symbol.upper())  # prix live via Binance
+    elif asset.type == "stock" or asset.type == "etf" or asset.type == "commodity":
+        price = get_stock_price(asset.symbol.upper()) # Actions et ETF
+    elif asset.type == "currency":
+        price = 1.0  # USD/EUR treated as 1:1 for portfolio valuation
+    else:
+        raise Exception("Type d'asset invalide")
+
+    return price
+
 
 def get_prix(asset_id:int):
+    """Prix d'un asset à partir de son id (charge l'asset dans une session courte, fermée avant le calcul du prix :
+    il peut télécharger sur Yahoo)."""
     with SessionLocal() as db:
         asset = db.query(Asset).filter(Asset.id == asset_id).first()
-        price = 0.0
 
-        if asset.type == "crypto":
-            new_symbol = asset.symbol + "USDT"  # rajout du USDT pour la rech binance
-            price = get_crypto_price(new_symbol.upper())  # prix live via Binance
-        elif asset.type == "stock" or asset.type == "etf" or asset.type == "commodity":
-            price = get_stock_price(asset.symbol.upper()) # Actions et ETF
-        elif asset.type == "currency":
-            price = 1.0  # USD/EUR treated as 1:1 for portfolio valuation
-        else:
-            raise Exception("Type d'asset invalide")
+    return get_price_for(asset)
 
-        return price
+
+# Historique déjà téléchargé : {(symbole, période, full_history): (données, heure time.monotonic)}.
+# Les périodes courtes bougent vite, les longues presque pas.
+_history_cache = {}
+_history_lock = threading.Lock()
+HISTORY_TTL = {"1h": 60, "12h": 60, "1d": 60, "1w": 600, "1m": 600, "6m": 3600, "1y": 3600, "5y": 3600}
+HISTORY_CACHE_MAX_ENTRIES = 1000  # au-delà, on purge les entrées périmées (chaque entrée garde un DataFrame ou des bougies)
+
+
+def _download_history(asset, period: str, full_history: bool):
+    """Téléchargement des données de l'historique, sans le dernier prix (qui, lui, ne doit jamais être caché)."""
+    if asset.type == "crypto":
+        if full_history:
+            return get_binance_history(asset.symbol, period, full_history=True)
+
+        candles = get_binance_history(asset.symbol, period)
+        return candles[0]["open"]
+
+    if full_history:
+        data, _ = get_stock_history(asset.symbol, period, full_history=True)  # dataframe, dernier prix (ignoré)
+        return data
+
+    return get_stock_history(asset.symbol, period)  # juste le prix X temps dans le passé
 
 
 def get_price_history(asset, period:str, full_history:bool=False):
     # renvoie un tuple quand full history = true, un élément unique si full history = false
-    symbol = asset.symbol
-    asset_id = asset.id
-
-    if asset.type == "crypto":
-        if full_history:
-            candles = get_binance_history(symbol, period,full_history=True)
-            return candles, get_prix(asset_id)
-        else:
-            candles = get_binance_history(symbol, period)
-            return candles[0]["open"]
-    elif asset.type == "stock" or asset.type == "etf":
-        if full_history:
-            return get_stock_history(symbol,period,full_history=True) # 2 variables : dataframe et dernier prix
-        else:
-            return get_stock_history(symbol,period) # juste le prix X temps dans le passé
-    else:
+    if asset.type not in ("crypto", "stock", "etf"):
         return 0
+
+    key = (asset.symbol, period, full_history)
+    ttl = HISTORY_TTL.get(period, 60)
+
+    with _history_lock:
+        entry = _history_cache.get(key)
+
+    if entry is not None and time.monotonic() - entry[1] <= ttl:
+        data = entry[0]
+    else:
+        data = _download_history(asset, period, full_history)  # une erreur n'est pas mise en cache
+
+        with _history_lock:
+            if len(_history_cache) >= HISTORY_CACHE_MAX_ENTRIES:
+                now = time.monotonic()
+                for k in [k for k, (_, t) in _history_cache.items() if now - t > HISTORY_TTL.get(k[1], 60)]:
+                    del _history_cache[k]
+
+            _history_cache[key] = (data, time.monotonic())
+
+    if full_history:
+        # le dernier prix est recalculé à chaque appel : le graphique reste à jour même avec des bougies en cache
+        return data, get_price_for(asset)
+
+    return data
 
 
 def calculate_percentage(symbol: str, period: str, db):
@@ -71,7 +118,43 @@ def calculate_percentage(symbol: str, period: str, db):
         return 0.0
 
 
-def calculate_percentage_bulk(db):
+def trading_day(last_bar):
+    """Jour de bourse d'une bougie (date locale de la place), None si la bougie est inconnue."""
+    return last_bar.date() if last_bar is not None else None
+
+
+def get_previous_closes(symbols, last_bars):
+    """Clôture de la veille de chaque ticker ({symbole: prix ou None}).
+
+    Elle ne change qu'une fois par jour de bourse : on ne la retélécharge que si le jour de la dernière bougie 1 minute
+    (last_bars) n'est plus celui de la valeur gardée. Bourse fermée ou férié, le jour ne change pas : aucun appel."""
+    to_download = []
+
+    for symbol in symbols:
+        cached = prev_close_cache.get(symbol)
+        day = trading_day(last_bars.get(symbol))
+
+        # Jour inconnu (pas de bougie) : on garde la valeur déjà connue, sinon on tente un téléchargement
+        if cached is None or (day is not None and cached[1] != day):
+            to_download.append(symbol)
+
+    if to_download:
+        histories = get_histories(to_download, period="5d", interval="1d")
+
+        for symbol, df in histories.items():
+            closes = df["Close"].dropna() if not df.empty and "Close" in df else None
+
+            if closes is None or len(closes) < 2:
+                continue  # pas de valeur : on réessaie au prochain passage
+
+            prev_close_cache[symbol] = (float(closes.iloc[-2]), trading_day(last_bars.get(symbol)))
+
+    return {symbol: prev_close_cache[symbol][0] if symbol in prev_close_cache else None for symbol in symbols}
+
+
+def calculate_percentage_bulk(db, last_bars=None):
+    """Variation sur 24h de chaque asset. last_bars : {symbole: heure de la dernière bougie 1 minute} (voir api.main)."""
+    last_bars = last_bars or {}
     assets = db.query(Asset).all()
     results = []
 
@@ -79,11 +162,18 @@ def calculate_percentage_bulk(db):
     stock_assets = [a for a in assets if a.type in ["stock", "etf"]]
     other_assets = [a for a in assets if a.type not in ["crypto", "stock", "etf"]]
 
-    # --- CRYPTO : calcul individuel via Binance ---
+    # --- CRYPTO : variation 24h glissante envoyée par le WS Binance ---
     for asset in crypto_assets:
+        change = get_crypto_change(asset.symbol.upper() + "USDT")
+
+        if change is not None and not math.isnan(change):
+            results.append({"symbol": asset.symbol, "percentage": round(change, 2)})
+            continue
+
+        # Pas encore de message du WS (démarrage) : calcul via les bougies Binance
         try:
             before = get_price_history(asset, "1d")
-            now = get_prix(asset.id)
+            now = get_price_for(asset)
             if not before or not now or float(before) == 0:
                 results.append({"symbol": asset.symbol, "percentage": 0.0})
                 continue
@@ -92,28 +182,21 @@ def calculate_percentage_bulk(db):
         except:
             results.append({"symbol": asset.symbol, "percentage": 0.0})
 
-    # --- STOCKS/ETF : téléchargés en parallèle dans le pool yfinance ---
+    # --- STOCKS/ETF : clôture de la veille gardée en cache (téléchargée une fois par jour de bourse) ---
     if stock_assets:
         symbols = [a.symbol for a in stock_assets]
         try:
-            histories = get_histories(symbols, period="5d", interval="1d")
+            previous_closes = get_previous_closes(symbols, last_bars)
 
             for asset in stock_assets:
                 try:
-                    df_daily = histories[asset.symbol]
+                    before = previous_closes.get(asset.symbol)
 
-                    if df_daily.empty or "Close" not in df_daily:
+                    if before is None:
                         results.append({"symbol": asset.symbol, "percentage": 0.0})
                         continue
 
-                    close_series = df_daily['Close'].dropna()
-
-                    if len(close_series) < 2:
-                        results.append({"symbol": asset.symbol, "percentage": 0.0})
-                        continue
-
-                    before = float(close_series.iloc[-2])
-                    now = get_prix(asset.id)  # depuis le cache
+                    now = get_price_for(asset)  # depuis le cache
 
                     if not before or not now or before == 0:
                         results.append({"symbol": asset.symbol, "percentage": 0.0})

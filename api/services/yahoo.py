@@ -40,6 +40,19 @@ def get_histories(symbols, period: str, interval: str) -> dict:
     return {symbol: future.result() for symbol, future in futures.items()}
 
 
+def last_bar_time(df: pd.DataFrame):
+    """Heure de la dernière bougie avec un cours (pd.Timestamp), None si indisponible."""
+    if df.empty or "Close" not in df:
+        return None
+
+    closes = df["Close"].dropna()
+
+    if closes.empty or not isinstance(closes.index[-1], pd.Timestamp):
+        return None
+
+    return closes.index[-1]
+
+
 def last_close(df: pd.DataFrame):
     """Dernier cours de clôture arrondi à 2 décimales, None si indisponible."""
     if df.empty or "Close" not in df:

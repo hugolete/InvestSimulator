@@ -9,7 +9,7 @@ import websockets
 from fastapi import HTTPException
 from api.db.db import SessionLocal
 from api.db.models import Asset
-from api.services.yahoo import get_history, get_histories, last_close
+from api.services.yahoo import get_history, get_histories, last_bar_time, last_close
 from dotenv import load_dotenv
 
 
@@ -28,8 +28,17 @@ FINNHUB_MAX_AGE = 180
 # Âge max du cache yfinance de api.main : rafraîchi toutes les 90s, + la durée du téléchargement (marge)
 STOCK_CACHE_MAX_AGE = 180
 
+# Marché fermé (dernière bougie 1 minute plus vieille que ça) : ticker rafraîchi tous les CLOSED_REFRESH_INTERVAL au lieu de 90s.
+# Seuil large : Yahoo sert certaines places (ex. Euronext, Xetra) avec ~15 min de retard, un marché ouvert ne doit pas passer pour fermé.
+MARKET_CLOSED_AFTER = 30 * 60
+CLOSED_REFRESH_INTERVAL = 30 * 60
+
 # Durée de vie d'un prix yfinance direct : évite de redemander le même ticker à chaque appel
 DIRECT_PRICE_TTL = 60
+
+# Durée de vie d'un échec de requête directe (pas de données, erreur Yahoo) : court, pour qu'un achat refusé pour un
+# incident passager ne reste pas bloqué longtemps
+DIRECT_FAILURE_TTL = 120
 
 # Reconnexion du WS : 5s, 10s, 20s... jusqu'à 5 min ; repart à 5s si la connexion a tenu au moins 1 min
 FIRST_RETRY_DELAY = 5
@@ -40,6 +49,24 @@ STABLE_CONNECTION = 60
 def is_fresh(timestamp, max_age):
     """Vrai si l'heure (time.monotonic) date de moins de max_age secondes."""
     return timestamp is not None and time.monotonic() - timestamp <= max_age
+
+
+def is_market_closed(last_bar, now=None):
+    """Vrai si la dernière bougie 1 minute (pd.Timestamp) est trop ancienne : le marché de ce ticker est fermé.
+    Inconnue (pas de données) = considéré ouvert, pour ne pas ralentir un ticker qu'on n'a jamais pu lire."""
+    if last_bar is None:
+        return False
+
+    last_bar = pd.Timestamp(last_bar)
+    last_bar = last_bar.tz_localize("UTC") if last_bar.tzinfo is None else last_bar
+    now = pd.Timestamp(now) if now is not None else pd.Timestamp.now(tz="UTC")
+
+    return (now - last_bar).total_seconds() > MARKET_CLOSED_AFTER
+
+
+def stock_cache_max_age(closed):
+    """Âge max du cache yfinance d'un ticker : un ticker au marché fermé n'est rafraîchi que tous les CLOSED_REFRESH_INTERVAL."""
+    return CLOSED_REFRESH_INTERVAL + STOCK_CACHE_MAX_AGE if closed else STOCK_CACHE_MAX_AGE
 
 
 async def start_finnhub_ws():
@@ -115,41 +142,50 @@ def get_stock_price(symbol: str):
     import api.main as main
 
     cached = main.stock_price_cache.get(symbol)
+    max_age = stock_cache_max_age(symbol in main.stock_market_closed)
 
-    if cached and is_fresh(main.stock_price_cache_time, STOCK_CACHE_MAX_AGE):
+    if cached and is_fresh(main.stock_price_times.get(symbol), max_age):
         return cached
 
     # 3. Requête yfinance directe (cache pas encore chargé au démarrage, ou ticker absent)
     direct = direct_prices.get(symbol)
 
-    if direct and is_fresh(direct[1], DIRECT_PRICE_TTL):
+    # Un échec (None) est retenu aussi, moins longtemps : sans ça un ticker sans données (ex. BZ=F) relançait
+    # un téléchargement Yahoo à chaque appel
+    if direct and is_fresh(direct[1], DIRECT_PRICE_TTL if direct[0] is not None else DIRECT_FAILURE_TTL):
         return direct[0]
 
     last_quote = last_close(get_history(symbol, period="1d", interval="1m"))
 
     # Gardé à part : jamais dans prices, sinon il passerait pour un prix Finnhub
-    if last_quote is not None:
-        direct_prices[symbol] = (last_quote, time.monotonic())
+    direct_prices[symbol] = (last_quote, time.monotonic())
 
     return last_quote
 
 
-def get_stock_prices(tickers):
-    """Dernier prix de chaque ticker ({symbole: prix ou None}), téléchargés en parallèle dans le pool yfinance."""
+def get_stock_quotes(tickers):
+    """Dernier prix et heure de la dernière bougie de chaque ticker ({symbole: (prix, heure)}, None si indisponible),
+    téléchargés en parallèle dans le pool yfinance."""
     histories = get_histories(tickers, period="1d", interval="1m")
 
-    return {ticker: last_close(df) for ticker, df in histories.items()}
+    return {ticker: (last_close(df), last_bar_time(df)) for ticker, df in histories.items()}
+
+
+def get_stock_prices(tickers):
+    """Dernier prix de chaque ticker ({symbole: prix ou None})."""
+    return {ticker: price for ticker, (price, _) in get_stock_quotes(tickers).items()}
 
 
 def get_stock_history(symbol:str,period:str,full_history:bool=False):
     # Paramètres compatibles avec Yahoo
+    # (intervalle, durée téléchargée) : la durée couvre juste la période demandée, avec de la marge pour les week-ends/fériés
     settings = {
-        "1h": ("1m", "7d"),
-        "12h": ("5m", "60d"),
-        "1d": ("15m", "60d"),
-        "1w": ("1h", "1y"),
-        "1m": ("1d", "1y"),
-        "6m": ("1d", "2y"),
+        "1h": ("1m", "5d"),
+        "12h": ("5m", "5d"),
+        "1d": ("15m", "5d"),
+        "1w": ("1h", "1mo"),
+        "1m": ("1d", "3mo"),
+        "6m": ("1d", "1y"),
         "1y": ("1wk", "5y"),
         "5y": ("1mo", "10y"),
     }
@@ -170,20 +206,21 @@ def get_stock_history(symbol:str,period:str,full_history:bool=False):
     now = datetime.now(timezone.utc)
     target_time = now - deltas[period]
 
+    # Prix d'hier : la clôture de la veille suffit, inutile de télécharger les bougies de 15 minutes avant
+    if period == "1d" and not full_history:
+        df_daily = get_history(symbol, period="5d", interval="1d")
+
+        if not df_daily.empty and len(df_daily) >= 2:
+            return float(df_daily['Close'].iloc[-2])
+
+        return 0.0
+
     df = get_history(symbol, period=yf_period, interval=interval)
 
     if df.empty:
         raise HTTPException(status_code=404, detail="Aucune donnée trouvée")
     else:
         df.index = pd.to_datetime(df.index, utc=True)
-
-        if period == "1d" and not full_history:
-            df_daily = get_history(symbol, period="5d", interval="1d")
-
-            if not df_daily.empty and len(df_daily) >= 2:
-                return float(df_daily['Close'].iloc[-2])
-
-            return 0.0
 
         if full_history:
             # retient que la période mentionnée pour le full (voir dict settings)

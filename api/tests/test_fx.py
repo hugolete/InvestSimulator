@@ -188,3 +188,95 @@ def test_slow_fetch_does_not_block_cached_readers(monkeypatch):
     assert rate == 1.15
     assert elapsed < 1.0
     assert fx._historical[date(2024, 1, 2)] == 1.2
+
+
+# ─────────────────────────────────────────────
+# Répit après un échec : pas un appel réseau (donc pas un timeout) par requête
+# ─────────────────────────────────────────────
+@pytest.fixture
+def clock(monkeypatch):
+    now = [1000.0]
+    monkeypatch.setattr(fx.time, "monotonic", lambda: now[0])
+
+    return now
+
+
+def test_failure_with_known_rate_backs_off(calls, clock):
+    """Panne de Frankfurter : le taux gardé est servi sans retenter pendant 60 s (avant : un timeout à chaque appel)"""
+    calls["queue"] = [FakeResponse(1.15), requests.Timeout("lent")]
+    assert fx.get_usd_per_eur() == 1.15
+
+    clock[0] += 7200  # taux périmé
+    assert fx.get_usd_per_eur() == 1.15  # tentative qui échoue
+    assert len(calls["urls"]) == 2
+
+    for _ in range(5):
+        clock[0] += 10
+        assert fx.get_usd_per_eur() == 1.15
+
+    assert len(calls["urls"]) == 2  # aucun nouvel appel pendant le répit
+
+
+def test_retries_after_the_backoff(calls, clock):
+    calls["queue"] = [FakeResponse(1.15), requests.Timeout("lent"), FakeResponse(1.30)]
+    fx.get_usd_per_eur()
+
+    clock[0] += 7200
+    fx.get_usd_per_eur()  # échec
+
+    clock[0] += fx.FAILURE_BACKOFF_SECONDS + 1
+
+    assert fx.get_usd_per_eur() == 1.30
+    assert len(calls["urls"]) == 3
+
+
+def test_failure_without_known_rate_backs_off_too(calls, clock):
+    """Redémarrage pendant la panne : plus d'attente de timeout à chaque appel, l'erreur est immédiate"""
+    calls["queue"] = [requests.Timeout("lent")]
+
+    with pytest.raises(fx.FxRateUnavailable):
+        fx.get_usd_per_eur()
+
+    for _ in range(3):
+        clock[0] += 5
+
+        with pytest.raises(fx.FxRateUnavailable):
+            fx.get_usd_per_eur()
+
+    assert len(calls["urls"]) == 1
+
+
+def test_recovers_after_the_backoff_without_known_rate(calls, clock):
+    calls["queue"] = [requests.Timeout("lent"), FakeResponse(1.22)]
+
+    with pytest.raises(fx.FxRateUnavailable):
+        fx.get_usd_per_eur()
+
+    clock[0] += fx.FAILURE_BACKOFF_SECONDS + 1
+
+    assert fx.get_usd_per_eur() == 1.22
+
+
+def test_success_clears_the_failure(calls, clock):
+    calls["queue"] = [FakeResponse(1.15), requests.Timeout("lent"), FakeResponse(1.30), requests.Timeout("lent")]
+    fx.get_usd_per_eur()
+
+    clock[0] += 7200
+    fx.get_usd_per_eur()                              # échec
+    clock[0] += fx.FAILURE_BACKOFF_SECONDS + 1
+    assert fx.get_usd_per_eur() == 1.30               # succès : l'échec est oublié
+    assert fx._latest["failed_at"] is None
+
+    clock[0] += 7200
+    assert fx.get_usd_per_eur() == 1.30               # nouvelle tentative immédiate (échoue, sert l'ancien taux)
+    assert len(calls["urls"]) == 4
+
+
+def test_failure_does_not_block_historical_rates(calls, clock):
+    """Le répit ne concerne que le taux du jour : un taux historique se demande à part"""
+    calls["queue"] = [requests.Timeout("lent"), FakeResponse(1.05)]
+
+    with pytest.raises(fx.FxRateUnavailable):
+        fx.get_usd_per_eur()
+
+    assert fx.get_usd_per_eur(date(2024, 1, 2)) == 1.05

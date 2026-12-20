@@ -51,14 +51,22 @@ def buy_asset(user,asset,amount_fiat:float,currency:str,comment:str,db:Session):
     # pour tous les profils, car les lots FIFO sont tenus même pour un profil non taxé
     usd_per_eur = get_rate_or_503(db)
 
+    if user is None or asset is None:
+        raise HTTPException(status_code=400, detail="Utilisateur ou asset inexistant")
+
+    # Prix récupéré AVANT le verrou, comme le taux : si le cache est vide, get_prix peut télécharger
+    # depuis Yahoo (plusieurs secondes) et bloquerait tous les autres écrivains (watcher, bot, règlement)
+    price = get_prix(asset.id)
+
+    if price is None:
+        raise HTTPException(status_code=404, detail=f"Impossible de récupérer le prix pour {asset.symbol}")
+
     # Verrou d'écriture pris avant la première lecture : un trade concurrent attend au lieu d'échouer
     begin_immediate(db)
 
     # vérifier que l’utilisateur possède assez de fonds
     currency_symbol = currency.upper()
     currency = db.query(Asset).filter(Asset.symbol == currency_symbol).first()
-    print(asset)
-    print(user)
 
     if currency is None:
         raise HTTPException(status_code=400, detail="Monnaie inexistante")
@@ -78,18 +86,10 @@ def buy_asset(user,asset,amount_fiat:float,currency:str,comment:str,db:Session):
     if amount_fiat > currency_user.quantity:
         amount_fiat = currency_user.quantity
 
-    if user is None or asset is None:
-        raise HTTPException(status_code=400, detail="Utilisateur ou asset inexistant")
-
     db.info["tob"] = None
     db.info["cgt"] = 0.0
 
     try:
-        price = get_prix(asset.id)
-
-        if price is None:
-            raise HTTPException(status_code=404, detail=f"Impossible de récupérer le prix pour {asset.symbol}")
-
         # montant converti en USD (prix des actifs en USD) ; la monnaie du profil est débitée de amount_fiat
         amount_usd = amount_fiat * usd_per_unit
         asset_amount = amount_usd / price
@@ -155,9 +155,6 @@ def buy_asset(user,asset,amount_fiat:float,currency:str,comment:str,db:Session):
         record_buy(db, user, asset, trade, usd_per_eur)
 
         db.commit()
-        db.refresh(trade)
-        db.refresh(assetToUpdate)
-        db.refresh(currency_user)
 
         return round(asset_amount, 5), round(price, 2)
     except Exception as e:
@@ -172,14 +169,20 @@ def sell_asset(user,asset,amount_asset:float,currency:str,comment:str,db:Session
     # pour tous les profils, car les lots FIFO sont tenus même pour un profil non taxé
     usd_per_eur = get_rate_or_503(db)
 
+    if user is None or asset is None:
+        raise HTTPException(status_code=400, detail="Utilisateur ou asset inexistant")
+
+    # Prix récupéré AVANT le verrou, comme le taux (voir buy_asset)
+    price = get_prix(asset.id)
+
+    if price is None:
+        raise HTTPException(status_code=404, detail=f"Impossible de récupérer le prix pour {asset.symbol}")
+
     # Verrou d'écriture pris avant la première lecture : un trade concurrent (watcher des stop-loss,
     # bot, front) attend au lieu d'échouer
     begin_immediate(db)
 
     # vérifier que l’utilisateur possède assez de l'asset qu'il veut vendre
-    if user is None or asset is None:
-        raise HTTPException(status_code=400, detail="Utilisateur ou asset inexistant")
-
     assetToUpdate = db.query(UserAsset).filter(UserAsset.user_id == user.id, UserAsset.asset_id == asset.id).first()
 
     if not assetToUpdate or assetToUpdate.quantity <= 0 or amount_asset > assetToUpdate.quantity + QUANTITY_EPSILON:
@@ -209,11 +212,6 @@ def sell_asset(user,asset,amount_asset:float,currency:str,comment:str,db:Session
     db.info["cgt"] = 0.0
 
     try:
-        price = get_prix(asset.id)
-
-        if price is None:
-            raise HTTPException(status_code=404, detail=f"Impossible de récupérer le prix pour {asset.symbol}")
-
         # produit en USD (base de la TOB), puis converti dans la monnaie créditée au profil
         proceeds_usd = amount_asset * price
         currency_amount = proceeds_usd / usd_per_unit
@@ -261,9 +259,6 @@ def sell_asset(user,asset,amount_asset:float,currency:str,comment:str,db:Session
             db.info["cgt"] = book_cgt_ytd(db, user, trade, usd_per_eur)
 
         db.commit()
-        db.refresh(trade)
-        db.refresh(assetToUpdate)
-        db.refresh(currency_user)
 
         return round(currency_amount, 2), round(price, 2)
     except Exception as e:

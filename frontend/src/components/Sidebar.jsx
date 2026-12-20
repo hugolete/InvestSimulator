@@ -1,23 +1,16 @@
 import React, {useCallback, useEffect, useState} from "react";
 import {useNavigate} from "react-router-dom";
-import {getAssets} from "../api/assets";
 import {addFavorite, getFavorites, deleteFavorite} from "../api/favorites";
 import {Search, Star, TrendingUp, Plus, Minus, LayoutDashboard, ChevronRight, X, Receipt} from "lucide-react";
 
-export default function Sidebar({isOpen, profileId, allPrices}) {
+// `assets` : actions, ETF et cryptos, chargés une seule fois par Dashboard
+export default function Sidebar({isOpen, profileId, allPrices, assets = []}) {
     const navigate = useNavigate();
-    const [allAssets, setAllAssets] = useState([]);
+    const allAssets = assets;
     const [search, setSearch] = useState("");
     const [favorites, setFavorites] = useState([]);
     const [showAdd, setShowAdd] = useState(false);
     const [showRemove, setShowRemove] = useState(false);
-
-    useEffect(() => {
-        getAssets().then(assetsData => {
-            const filter = assetsData.filter(a => a.type === "stock" || a.type === "etf" || a.type === "crypto");
-            setAllAssets(filter);
-        });
-    }, []);
 
     const fetchFavorites = useCallback(() => {
         getFavorites(profileId).then(setFavorites)

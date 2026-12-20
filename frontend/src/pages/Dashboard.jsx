@@ -1,7 +1,7 @@
 import React, {useEffect, useState} from "react";
 import {Navigate, Outlet, useNavigate} from "react-router-dom";
 import Sidebar from "../components/Sidebar";
-import {getAllPrices} from "../api/assets";
+import {getAllPrices, getAssets} from "../api/assets";
 import {editProfile, getProfile} from "../api/profiles";
 import {setTaxRegime} from "../api/taxes";
 import {Menu, PanelLeftClose, PanelLeftOpen, User, DollarSign, Wallet, Shield, X} from "lucide-react";
@@ -15,6 +15,7 @@ function Dashboard({ profileId }) {
     const navigate = useNavigate();
     const [newProfileName, setNewProfileName] = useState("");
     const [allPrices, setAllPrices] = useState({});
+    const [assets, setAssets] = useState([]);
     const [isTaxSaving, setIsTaxSaving] = useState(false);
 
     const handleNameChangeSubmit = async (e) => {
@@ -79,6 +80,13 @@ function Dashboard({ profileId }) {
         fetchProfileData(profileId, { initial: true });
     }, [profileId]);
 
+    // Liste des actifs chargée une seule fois et partagée (Sidebar + DashboardContent la rechargeaient chacun)
+    useEffect(() => {
+        getAssets().then(assetsData => {
+            setAssets(assetsData.filter(a => a.type === "stock" || a.type === "etf" || a.type === "crypto"));
+        }).catch(err => console.error("Erreur lors du chargement des actifs:", err));
+    }, []);
+
     useEffect(() => {
         const fetchAllPrices = () => {
             getAllPrices().then(pricesData => {
@@ -110,7 +118,7 @@ function Dashboard({ profileId }) {
     return (
         <div style={{ display: "flex", height: "100vh", backgroundColor: "#0b0f19", color: "#f8fafc", overflow: "hidden" }}>
             {/* Sidebar */}
-            <Sidebar isOpen={isSidebarOpen} profileId={profileId} allPrices={allPrices} />
+            <Sidebar isOpen={isSidebarOpen} profileId={profileId} allPrices={allPrices} assets={assets} />
 
             {/* Main content area */}
             <div style={{ flexGrow: 1, display: "flex", flexDirection: "column", height: "100vh", overflowY: "auto" }}>
@@ -204,7 +212,7 @@ function Dashboard({ profileId }) {
                 </header>
 
                 <main style={{ flexGrow: 1, padding: "24px", overflowY: "auto" }}>
-                    <Outlet context={{ profileData: profile, refreshProfile: refreshProfile, allPrices: allPrices, openProfileSettings: () => setIsProfileInfoOpen(true) }} />
+                    <Outlet context={{ profileData: profile, refreshProfile: refreshProfile, allPrices: allPrices, assets: assets, openProfileSettings: () => setIsProfileInfoOpen(true) }} />
                 </main>
             </div>
 

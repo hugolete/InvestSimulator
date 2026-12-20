@@ -31,7 +31,7 @@ jest.mock("recharts", () => {
 });
 
 import React from "react";
-import { render, screen, fireEvent, waitFor } from "@testing-library/react";
+import { render, screen, fireEvent, waitFor, act } from "@testing-library/react";
 import { MemoryRouter, Routes, Route, Outlet, useOutletContext } from "react-router-dom";
 import { apiGet, apiPost, apiDelete, apiPut, apiForm } from "../api/api";
 import * as assetsApi from "../api/assets";
@@ -174,17 +174,19 @@ describe("assets.js", () => {
         });
     });
 
-    test("fetchAssetData appelle apiGet 3 fois en parallèle", async () => {
+    test("fetchAssetData n'appelle que l'actif et le prix à 1 jour", async () => {
         apiGet
             .mockResolvedValueOnce({ symbol: "BTC", price: 60000 })
-            .mockResolvedValueOnce({ history: { "1d": 59000 } })
-            .mockResolvedValueOnce({ "1d": -1.5 });
+            .mockResolvedValueOnce(59000);
         const { fetchAssetData } = require("../api/assets");
         const result = await fetchAssetData("BTC");
-        expect(apiGet).toHaveBeenCalledTimes(3);
-        expect(result).toHaveProperty("asset");
-        expect(result).toHaveProperty("history");
-        expect(result).toHaveProperty("percentages");
+        expect(apiGet).toHaveBeenCalledTimes(2);
+        expect(apiGet).toHaveBeenCalledWith("/api/assets/BTC");
+        expect(apiGet).toHaveBeenCalledWith("/api/prices/history/BTC/1d");
+        expect(result.asset.price).toBe(60000);
+        // forme attendue par AssetPage : history.history["1d"]
+        expect(result.history).toEqual({ history: { "1d": 59000 } });
+        expect(result).not.toHaveProperty("percentages");
     });
 
     test("fetchAssetData lève une erreur si apiGet échoue", async () => {
@@ -496,11 +498,11 @@ describe("PriceChart.jsx", () => {
 describe("Sidebar.jsx", () => {
     const Sidebar = require("../components/Sidebar").default;
 
+    // La liste est chargée et filtrée (actions, ETF, cryptos) par Dashboard, puis passée en prop
     const mockAssets = [
         { symbol: "BTC", name: "Bitcoin", type: "crypto" },
         { symbol: "AAPL", name: "Apple", type: "stock" },
         { symbol: "SPY", name: "SPDR S&P 500", type: "etf" },
-        { symbol: "USD", name: "Dollar", type: "currency" },
     ];
 
     let getAssetsSpy, getFavoritesSpy;
@@ -516,12 +518,12 @@ describe("Sidebar.jsx", () => {
         getFavoritesSpy.mockRestore();
     });
 
-    const renderSidebar = (isOpen = true) =>
-        render(<MemoryRouter><Sidebar isOpen={isOpen} profileId={1} allPrices={{}} /></MemoryRouter>);
+    const renderSidebar = (isOpen = true, assets = mockAssets) =>
+        render(<MemoryRouter><Sidebar isOpen={isOpen} profileId={1} allPrices={{}} assets={assets} /></MemoryRouter>);
 
     test("n'est pas rendu quand isOpen = false", async () => {
         const { container } = renderSidebar(false);
-        await waitFor(() => expect(getAssetsSpy).toHaveBeenCalled());
+        await waitFor(() => expect(getFavoritesSpy).toHaveBeenCalled());
         expect(container.querySelector("aside")).toBeNull();
     });
 
@@ -532,23 +534,27 @@ describe("Sidebar.jsx", () => {
         });
     });
 
-    test("filtre les currencies de la liste", async () => {
+    test("ne charge pas la liste des actifs lui-même (reçue de Dashboard)", async () => {
         renderSidebar();
-        await waitFor(() => {
-            expect(screen.queryByText("Dollar")).not.toBeInTheDocument();
-        });
+        await waitFor(() => expect(getFavoritesSpy).toHaveBeenCalled());
+        expect(getAssetsSpy).not.toHaveBeenCalled();
+    });
+
+    test("fonctionne sans liste d'actifs (pas encore chargée)", async () => {
+        const { container } = render(<MemoryRouter><Sidebar isOpen={true} profileId={1} allPrices={{}} /></MemoryRouter>);
+        await waitFor(() => expect(container.querySelector("aside")).toBeInTheDocument());
     });
 
     test("affiche les résultats de recherche quand on tape", async () => {
         renderSidebar();
-        await waitFor(() => expect(getAssetsSpy).toHaveBeenCalled());
+        await waitFor(() => expect(getFavoritesSpy).toHaveBeenCalled());
         fireEvent.change(screen.getByPlaceholderText(/Recherche/i), { target: { value: "BTC" } });
         await waitFor(() => expect(screen.getByText("Bitcoin")).toBeInTheDocument());
     });
 
     test("affiche 'Aucun résultat' si la recherche ne trouve rien", async () => {
         renderSidebar();
-        await waitFor(() => expect(getAssetsSpy).toHaveBeenCalled());
+        await waitFor(() => expect(getFavoritesSpy).toHaveBeenCalled());
         fireEvent.change(screen.getByPlaceholderText(/Recherche/i), { target: { value: "XXXXXXXXXXX" } });
         await waitFor(() => expect(screen.getByText(/Aucun résultat/i)).toBeInTheDocument());
     });
@@ -595,7 +601,7 @@ describe("DashboardContent + PortfolioHeader (profil partagé par Dashboard)", (
             { symbol: "AAPL", name: "Apple", type: "stock", quantity: 0.00000001, worth: 0 },
         ],
     };
-    const context = (p) => ({ profileData: p, refreshProfile: jest.fn(), allPrices: { BTC: 3000 } });
+    const context = (p, assets = []) => ({ profileData: p, refreshProfile: jest.fn(), allPrices: { BTC: 3000 }, assets });
 
     beforeEach(() => {
         spies = [
@@ -611,7 +617,7 @@ describe("DashboardContent + PortfolioHeader (profil partagé par Dashboard)", (
     test("affiche seulement les positions actives (hors cash et quantités nulles)", async () => {
         render(outletTree(<DashboardContent />, context(profile)));
 
-        await waitFor(() => expect(assetsApi.getAssets).toHaveBeenCalled());
+        await waitFor(() => expect(assetsApi.getAssetDailyPercentages).toHaveBeenCalled());
         expect(screen.getByText("Bitcoin")).toBeInTheDocument();
         expect(screen.queryByText("Dollar")).not.toBeInTheDocument();
         expect(screen.queryByText("Ethereum")).not.toBeInTheDocument();
@@ -628,7 +634,7 @@ describe("DashboardContent + PortfolioHeader (profil partagé par Dashboard)", (
 
     test("l'en-tête affiche total, gain vs départ, performance et liquidités", async () => {
         render(outletTree(<DashboardContent />, context(profile)));
-        await waitFor(() => expect(assetsApi.getAssets).toHaveBeenCalled());
+        await waitFor(() => expect(assetsApi.getAssetDailyPercentages).toHaveBeenCalled());
 
         expect(screen.getByText(`$${fmtUsd(2500)}`)).toBeInTheDocument();     // valeur totale
         expect(screen.getByText(`+$${fmtUsd(500)}`)).toBeInTheDocument();     // vs départ (2000)
@@ -639,12 +645,36 @@ describe("DashboardContent + PortfolioHeader (profil partagé par Dashboard)", (
 
     test("se met à jour quand le profil du contexte change (après un trade)", async () => {
         const { rerender } = render(outletTree(<DashboardContent />, context(profile)));
-        await waitFor(() => expect(assetsApi.getAssets).toHaveBeenCalled());
+        await waitFor(() => expect(assetsApi.getAssetDailyPercentages).toHaveBeenCalled());
 
         rerender(outletTree(<DashboardContent />, context({ ...profile, total_worth: 3200, performance: 60 })));
 
         expect(screen.getByText(`$${fmtUsd(3200)}`)).toBeInTheDocument();
         expect(screen.getByText("(+60.00%)")).toBeInTheDocument();
+    });
+
+    test("ne charge pas la liste des actifs lui-même (reçue de Dashboard)", async () => {
+        render(outletTree(<DashboardContent />, context(profile, [{ symbol: "BTC", name: "Bitcoin", type: "crypto" }])));
+
+        await waitFor(() => expect(assetsApi.getAssetDailyPercentages).toHaveBeenCalled());
+        expect(assetsApi.getAssets).not.toHaveBeenCalled();
+    });
+
+    test("rafraîchit les variations toutes les 60 s (le backend ne les recalcule que toutes les 90 s)", async () => {
+        jest.useFakeTimers();
+        try {
+            render(outletTree(<DashboardContent />, context(profile)));
+            await act(async () => {});
+            expect(assetsApi.getAssetDailyPercentages).toHaveBeenCalledTimes(1);
+
+            await act(async () => { jest.advanceTimersByTime(59000); });
+            expect(assetsApi.getAssetDailyPercentages).toHaveBeenCalledTimes(1);
+
+            await act(async () => { jest.advanceTimersByTime(1000); });
+            expect(assetsApi.getAssetDailyPercentages).toHaveBeenCalledTimes(2);
+        } finally {
+            jest.useRealTimers();
+        }
     });
 });
 
@@ -657,11 +687,12 @@ describe("Dashboard.jsx", () => {
 
     // Page enfant qui compte ses montages et peut déclencher refreshProfile
     function Probe() {
-        const { profileData, refreshProfile } = useOutletContext();
+        const { profileData, refreshProfile, assets } = useOutletContext();
         React.useEffect(() => { mountCount += 1; }, []);
         return (
             <div>
                 <span>{`Solde: ${profileData.total_worth}`}</span>
+                <span data-testid="shared-assets">{(assets ?? []).map(a => a.symbol).join(",")}</span>
                 <button onClick={refreshProfile}>Rafraîchir</button>
             </div>
         );
@@ -692,6 +723,36 @@ describe("Dashboard.jsx", () => {
     });
 
     afterEach(() => Object.values(spies).forEach(s => s.mockRestore()));
+
+    test("charge la liste des actifs une seule fois et la partage (contexte + Sidebar), sans les devises", async () => {
+        spies.getProfile.mockResolvedValue(profileWith(2000));
+        spies.getAssets.mockResolvedValue([
+            { symbol: "BTC", name: "Bitcoin", type: "crypto" },
+            { symbol: "AAPL", name: "Apple", type: "stock" },
+            { symbol: "USD", name: "Dollar", type: "currency" },
+            { symbol: "BZ=F", name: "Brent", type: "commodity" },
+        ]);
+
+        renderDashboard(1);
+
+        await waitFor(() => expect(screen.getByTestId("shared-assets")).toHaveTextContent("BTC,AAPL"));
+        fireEvent.change(screen.getByPlaceholderText(/Recherche/i), { target: { value: "Apple" } });
+        await waitFor(() => expect(screen.getAllByText("Apple").length).toBeGreaterThan(0));   // la Sidebar a la même liste
+
+        expect(spies.getAssets).toHaveBeenCalledTimes(1);
+        expect(screen.getByTestId("shared-assets")).not.toHaveTextContent("USD");
+        expect(screen.getByTestId("shared-assets")).not.toHaveTextContent("BZ=F");
+    });
+
+    test("un échec de chargement des actifs n'empêche pas d'afficher le profil", async () => {
+        spies.getProfile.mockResolvedValue(profileWith(2000));
+        spies.getAssets.mockRejectedValue(new Error("Network error"));
+
+        renderDashboard(1);
+
+        await waitFor(() => expect(screen.getByText("Solde: 2000")).toBeInTheDocument());
+        expect(screen.getByTestId("shared-assets")).toHaveTextContent("");
+    });
 
     test("redirige vers l'accueil si aucun profil n'est sélectionné", async () => {
         renderDashboard(null);
@@ -748,7 +809,6 @@ describe("AssetPage.jsx - achat", () => {
             fetchAssetData: jest.spyOn(assetsApi, "fetchAssetData").mockResolvedValue({
                 asset: { symbol: "BTC", name: "Bitcoin", type: "crypto", sector: "Crypto", price: 50000 },
                 history: { history: { "1d": 49000 } },
-                percentages: {},
             }),
             fetchChartData: jest.spyOn(assetsApi, "fetchChartData").mockResolvedValue({ data: [] }),
             buyAsset: jest.spyOn(assetsApi, "buyAsset"),
@@ -792,6 +852,51 @@ describe("AssetPage.jsx - achat", () => {
         });
         expect(context.refreshProfile).not.toHaveBeenCalled();
     });
+
+    test("toutes les 30 s, seul l'actif est rechargé (pas l'historique des prix)", async () => {
+        const getAssetSpy = jest.spyOn(assetsApi, "getAsset")
+            .mockResolvedValue({ symbol: "BTC", name: "Bitcoin", type: "crypto", sector: "Crypto", price: 51000 });
+        jest.useFakeTimers();
+
+        try {
+            render(outletTree(<AssetPage profileId={1} />, context, {
+                initialPath: "/dashboard/asset/BTC", childPath: "asset/:symbol",
+            }));
+            await act(async () => {});
+            expect(spies.fetchAssetData).toHaveBeenCalledTimes(1);   // chargement de la page
+            expect(getAssetSpy).not.toHaveBeenCalled();
+
+            await act(async () => { jest.advanceTimersByTime(30000); });
+
+            expect(getAssetSpy).toHaveBeenCalledTimes(1);
+            expect(getAssetSpy).toHaveBeenCalledWith("BTC");
+            expect(spies.fetchAssetData).toHaveBeenCalledTimes(1);   // pas rappelé : 3 requêtes de moins toutes les 30 s
+        } finally {
+            jest.useRealTimers();
+            getAssetSpy.mockRestore();
+        }
+    });
+
+    test("un rafraîchissement du prix qui échoue ne casse pas la page", async () => {
+        const getAssetSpy = jest.spyOn(assetsApi, "getAsset").mockRejectedValue(new Error("Network error"));
+        const consoleError = jest.spyOn(console, "error").mockImplementation(() => {});
+        jest.useFakeTimers();
+
+        try {
+            render(outletTree(<AssetPage profileId={1} />, context, {
+                initialPath: "/dashboard/asset/BTC", childPath: "asset/:symbol",
+            }));
+            await act(async () => {});
+            await act(async () => { jest.advanceTimersByTime(30000); });
+
+            expect(getAssetSpy).toHaveBeenCalledTimes(1);
+            expect(screen.getByRole("heading", { name: "Bitcoin" })).toBeInTheDocument();
+        } finally {
+            jest.useRealTimers();
+            getAssetSpy.mockRestore();
+            consoleError.mockRestore();
+        }
+    });
 });
 
 // ─────────────────────────────────────────────
@@ -826,16 +931,14 @@ describe("Régressions Frontend", () => {
         expect(result).toEqual(["BTC", "ETH"]);
     });
 
-    test("fetchAssetData retourne asset, history et percentages", async () => {
+    test("fetchAssetData retourne asset et history", async () => {
         apiGet
             .mockResolvedValueOnce({ symbol: "BTC", price: 60000 })
-            .mockResolvedValueOnce({ symbol: "BTC", history: {} })
-            .mockResolvedValueOnce({ "1d": -1.5 });
+            .mockResolvedValueOnce(59000);
         const { fetchAssetData } = require("../api/assets");
         const result = await fetchAssetData("BTC");
         expect(result).toHaveProperty("asset");
         expect(result).toHaveProperty("history");
-        expect(result).toHaveProperty("percentages");
         expect(result.asset.symbol).toBe("BTC");
     });
 });

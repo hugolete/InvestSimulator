@@ -24,15 +24,20 @@ export async function getAllPrices(){
     return apiGet("/api/allprices")
 }
 
+export async function getAssetPriceAt(symbol, period){
+    return apiGet(`/api/prices/history/${symbol}/${period}`)
+}
+
+// Chargement de la page d'un actif : l'actif + le prix d'il y a 1 jour (seule période utilisée).
+// `history` garde la forme { history: { "1d": prix } } attendue par AssetPage.
 export async function fetchAssetData(symbol) {
     try {
-        const [asset, history, percentages] = await Promise.all([
+        const [asset, priceYesterday] = await Promise.all([
             getAsset(symbol),
-            getAssetPriceHistory(symbol),
-            getAssetPercentages(symbol),
+            getAssetPriceAt(symbol, "1d"),
         ])
 
-        return { asset, history, percentages }
+        return { asset, history: { history: { "1d": priceYesterday } } }
 
     } catch (error) {
         console.error("Erreur lors du chargement des données de la page d'actif:", error)
