@@ -55,8 +55,9 @@ def buy_asset(user,asset,amount_fiat:float,currency:str,comment:str,db:Session):
         raise HTTPException(status_code=400, detail="Utilisateur ou asset inexistant")
 
     # Prix récupéré AVANT le verrou, comme le taux : si le cache est vide, get_prix peut télécharger
-    # depuis Yahoo (plusieurs secondes) et bloquerait tous les autres écrivains (watcher, bot, règlement)
-    price = get_prix(asset.id)
+    # depuis Yahoo (plusieurs secondes) et bloquerait tous les autres écrivains (watcher, bot, règlement).
+    # strict : jamais le cache ~30 min d'un marché fermé, qui vaudrait encore le cours de la veille à l'ouverture
+    price = get_prix(asset.id, strict=True)
 
     if price is None:
         raise HTTPException(status_code=404, detail=f"Impossible de récupérer le prix pour {asset.symbol}")
@@ -172,8 +173,8 @@ def sell_asset(user,asset,amount_asset:float,currency:str,comment:str,db:Session
     if user is None or asset is None:
         raise HTTPException(status_code=400, detail="Utilisateur ou asset inexistant")
 
-    # Prix récupéré AVANT le verrou, comme le taux (voir buy_asset)
-    price = get_prix(asset.id)
+    # Prix récupéré AVANT le verrou, comme le taux, et strict (voir buy_asset)
+    price = get_prix(asset.id, strict=True)
 
     if price is None:
         raise HTTPException(status_code=404, detail=f"Impossible de récupérer le prix pour {asset.symbol}")

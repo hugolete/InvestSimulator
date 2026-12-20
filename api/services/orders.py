@@ -40,7 +40,7 @@ def set_protection(user, asset, order_type: str, percentage: float, quantity: fl
     validate_percentage(percentage)
     validate_quantity(db, user.id, asset.id, quantity)
 
-    current_price = get_prix(asset.id)
+    current_price = get_prix(asset.id, strict=True)  # base du seuil : pas un cours de la veille à l'ouverture
     if not current_price:
         raise HTTPException(status_code=404, detail="Prix actuel indisponible")
 
@@ -109,16 +109,21 @@ def check_triggers(db: Session):
     handled_positions = set()
     prices_this_run = {}  # un seul prix par asset et par passage, même si 10 profils ont un ordre dessus
 
-    for order in orders:
-        position_key = (order.user_id, order.asset_id)
+    # Identifiants lus AVANT la boucle : un commit (ou un rollback) expire tous les objets, et relire un attribut de
+    # l'ordre opposé, supprimé entre-temps avec sa position, lèverait ObjectDeletedError et arrêterait tout le passage
+    pending = [(order, order.id, order.user_id, order.asset_id) for order in orders]
+
+    for order, order_id, user_id, asset_id in pending:
+        position_key = (user_id, asset_id)
         if position_key in handled_positions:
-            continue  # l'autre ordre de cette position s'est déjà déclenché ce tour-ci
+            continue  # l'autre ordre de cette position s'est déjà déclenché (et a été supprimé) ce tour-ci
 
         try:
-            if order.asset_id not in prices_this_run:
-                prices_this_run[order.asset_id] = get_price_for(order.asset)
+            if asset_id not in prices_this_run:
+                # strict : un stop-loss ne doit pas attendre ~30 min l'ouverture d'un marché déclaré fermé
+                prices_this_run[asset_id] = get_price_for(order.asset, strict=True)
 
-            current_price = prices_this_run[order.asset_id]
+            current_price = prices_this_run[asset_id]
             if not current_price:
                 continue
 
@@ -132,7 +137,7 @@ def check_triggers(db: Session):
             if not triggered:
                 continue
 
-            held = get_held_quantity(db, order.user_id, order.asset_id)
+            held = get_held_quantity(db, user_id, asset_id)
             quantity = min(order.quantity, held)
 
             if quantity > 0:
@@ -146,15 +151,15 @@ def check_triggers(db: Session):
                     comment=order_type  # Sera loggé dans la table 'trades'
                 )
             else:
-                print(f"[Orders] {order_type} ignoré : plus de position (user {order.user_id}, asset {order.asset_id})")
+                print(f"[Orders] {order_type} ignoré : plus de position (user {user_id}, asset {asset_id})")
 
             # Ordre terminé : on supprime aussi l'ordre opposé de la même position
             # (lecture puis écriture : verrou d'écriture pris d'abord, voir db.begin_immediate)
             begin_immediate(db)
-            delete_orders_for_position(db, order.user_id, order.asset_id)
+            delete_orders_for_position(db, user_id, asset_id)
             db.commit()
             handled_positions.add(position_key)
 
         except Exception as e:
             db.rollback()
-            print(f"[Orders] Erreur sur l'ordre {getattr(order, 'id', '?')} : {e}")
+            print(f"[Orders] Erreur sur l'ordre {order_id} : {e}")

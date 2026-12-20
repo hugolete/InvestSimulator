@@ -11,15 +11,17 @@ from api.services.yahoo import get_histories
 prev_close_cache = {}
 
 
-def get_price_for(asset):
-    """Prix d'un asset déjà chargé (pas de session) : à préférer à get_prix dans les boucles, qui ont déjà l'asset."""
+def get_price_for(asset, strict: bool = False):
+    """Prix d'un asset déjà chargé (pas de session) : à préférer à get_prix dans les boucles, qui ont déjà l'asset.
+    strict : prix pour exécuter un trade ou un ordre (voir finnhub_ws.get_stock_price)."""
     price = 0.0
 
     if asset.type == "crypto":
         new_symbol = asset.symbol + "USDT"  # rajout du USDT pour la rech binance
         price = get_crypto_price(new_symbol.upper())  # prix live via Binance
     elif asset.type == "stock" or asset.type == "etf" or asset.type == "commodity":
-        price = get_stock_price(asset.symbol.upper()) # Actions et ETF
+        # strict passé seulement s'il est demandé : les appels d'affichage restent get_stock_price(symbole)
+        price = get_stock_price(asset.symbol.upper(), strict=True) if strict else get_stock_price(asset.symbol.upper())
     elif asset.type == "currency":
         price = 1.0  # USD/EUR treated as 1:1 for portfolio valuation
     else:
@@ -28,13 +30,13 @@ def get_price_for(asset):
     return price
 
 
-def get_prix(asset_id:int):
+def get_prix(asset_id:int, strict: bool = False):
     """Prix d'un asset à partir de son id (charge l'asset dans une session courte, fermée avant le calcul du prix :
-    il peut télécharger sur Yahoo)."""
+    il peut télécharger sur Yahoo). strict : prix pour exécuter un trade ou un ordre."""
     with SessionLocal() as db:
         asset = db.query(Asset).filter(Asset.id == asset_id).first()
 
-    return get_price_for(asset)
+    return get_price_for(asset, strict=True) if strict else get_price_for(asset)
 
 
 # Historique déjà téléchargé : {(symbole, période, full_history): (données, heure time.monotonic)}.
@@ -65,6 +67,11 @@ def get_price_history(asset, period:str, full_history:bool=False):
     # renvoie un tuple quand full history = true, un élément unique si full history = false
     if asset.type not in ("crypto", "stock", "etf"):
         return 0
+
+    # Prix d'hier d'une action / ETF : la même clôture que les variations du dashboard (pas deux valeurs différentes
+    # pour le même actif), téléchargée une fois par jour de bourse au lieu de toutes les minutes
+    if period == "1d" and not full_history and asset.type in ("stock", "etf"):
+        return get_previous_close(asset.symbol) or 0.0
 
     key = (asset.symbol, period, full_history)
     ttl = HISTORY_TTL.get(period, 60)
@@ -123,6 +130,34 @@ def trading_day(last_bar):
     return last_bar.date() if last_bar is not None else None
 
 
+def previous_close_from(closes, day):
+    """Clôture de la veille du jour de bourse `day`, à partir des clôtures journalières (None si pas assez de données).
+
+    D'habitude la dernière ligne est le jour en cours : la veille est l'avant-dernière. Mais juste après l'ouverture,
+    Yahoo peut déjà servir les bougies 1 minute du jour sans la ligne journalière du jour : la dernière ligne est alors
+    déjà la veille. Sans ce test, la clôture d'avant-hier serait gardée en cache pour toute la journée."""
+    if closes is None or closes.empty:
+        return None
+
+    last_row = closes.index[-1]
+    last_row_day = last_row.date() if hasattr(last_row, "date") else None
+
+    if day is not None and last_row_day is not None and last_row_day < day:
+        return float(closes.iloc[-1])
+
+    if len(closes) < 2:
+        return None
+
+    return float(closes.iloc[-2])
+
+
+def get_previous_close(symbol):
+    """Clôture de la veille d'une action / ETF, du même cache que les variations du dashboard (voir get_previous_closes)."""
+    import api.main as main  # import tardif : api.main importe ce module
+
+    return get_previous_closes([symbol], main.stock_last_bars).get(symbol)
+
+
 def get_previous_closes(symbols, last_bars):
     """Clôture de la veille de chaque ticker ({symbole: prix ou None}).
 
@@ -143,11 +178,13 @@ def get_previous_closes(symbols, last_bars):
 
         for symbol, df in histories.items():
             closes = df["Close"].dropna() if not df.empty and "Close" in df else None
+            day = trading_day(last_bars.get(symbol))
+            prev_close = previous_close_from(closes, day)
 
-            if closes is None or len(closes) < 2:
+            if prev_close is None:
                 continue  # pas de valeur : on réessaie au prochain passage
 
-            prev_close_cache[symbol] = (float(closes.iloc[-2]), trading_day(last_bars.get(symbol)))
+            prev_close_cache[symbol] = (prev_close, day)
 
     return {symbol: prev_close_cache[symbol][0] if symbol in prev_close_cache else None for symbol in symbols}
 

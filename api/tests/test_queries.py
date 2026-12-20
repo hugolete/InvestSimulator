@@ -140,14 +140,15 @@ class TestCheckTriggers:
 
             symbols = []
 
-            def fake_price(asset):
-                symbols.append(asset.symbol)
+            def fake_price(asset, strict=False):
+                symbols.append((asset.symbol, strict))
                 return 60000.0
 
             with patch("api.services.orders.get_price_for", side_effect=fake_price):
                 check_triggers(s)  # rien ne se déclenche (SL à 50000 / 1, TP AAPL à 110)
 
-        assert sorted(symbols) == ["AAPL", "BTC"]
+        # un prix par asset, et strict : un ordre ne se déclenche pas sur le cache ~30 min d'un marché fermé
+        assert sorted(symbols) == [("AAPL", True), ("BTC", True)]
 
     def test_triggered_order_still_sells(self, seeded):
         with seeded() as s:
@@ -164,3 +165,28 @@ class TestCheckTriggers:
                 check_triggers(s)  # BTC sous le stop-loss de 50000
 
         assert sold == [("alice", "BTC", 0.5)]
+
+    def test_deleted_opposite_order_does_not_stop_the_run(self, seeded):
+        """Le SL d'alice se déclenche et supprime son TP (même position) puis commit. Arrivé au TP supprimé, relire
+        ses attributs levait ObjectDeletedError hors du try : tout le passage s'arrêtait et l'ordre de bob attendait."""
+        with seeded() as s:
+            s.add(UserAsset(user_id=1, asset_id=1, quantity=0.5))
+            s.add(UserAsset(user_id=2, asset_id=1, quantity=1.0))
+            # TP d'alice sur BTC, après son SL : supprimé quand le SL se déclenche
+            s.add(Order(user_id=1, asset_id=1, order_type="TAKE_PROFIT", target_percentage=10.0, trigger_price=1.0, quantity=0.5))
+            s.add(Order(user_id=2, asset_id=1, order_type="STOP_LOSS", target_percentage=-5.0, trigger_price=50000.0, quantity=1.0))
+            s.commit()
+
+            sold = []
+
+            def fake_sell(user, asset, **kwargs):
+                sold.append((user.name, asset.symbol, kwargs["amount_asset"]))
+
+            with patch("api.services.orders.get_price_for", return_value=40000.0), \
+                 patch("api.services.orders.sell_asset", side_effect=fake_sell):
+                check_triggers(s)
+
+            remaining = s.query(Order).count()
+
+        assert sold == [("alice", "BTC", 0.5), ("bob", "BTC", 1.0)]
+        assert remaining == 0  # AAPL d'alice : plus de position, ordre supprimé aussi

@@ -132,8 +132,11 @@ def run_finnhub_ws():
     loop.run_forever()
 
 
-def get_stock_price(symbol: str):
-    """Prix d'une action / ETF : prix Finnhub récent -> cache yfinance (~90s) -> requête yfinance directe."""
+def get_stock_price(symbol: str, strict: bool = False):
+    """Prix d'une action / ETF : prix Finnhub récent -> cache yfinance (~90s) -> requête yfinance directe.
+
+    strict : prix pour exécuter un trade ou un ordre. Le cache d'un ticker au marché fermé (gardé ~30 min) n'est alors
+    accepté que s'il a moins de STOCK_CACHE_MAX_AGE : à l'ouverture, on ne trade pas au cours de la veille."""
     # 1. Prix du WS Finnhub, seulement s'il est récent (sinon un WS coupé figerait le prix)
     if symbol in prices and is_fresh(price_times.get(symbol), FINNHUB_MAX_AGE):
         return prices[symbol]
@@ -142,7 +145,8 @@ def get_stock_price(symbol: str):
     import api.main as main
 
     cached = main.stock_price_cache.get(symbol)
-    max_age = stock_cache_max_age(symbol in main.stock_market_closed)
+    closed = symbol in main.stock_market_closed
+    max_age = STOCK_CACHE_MAX_AGE if strict else stock_cache_max_age(closed)
 
     if cached and is_fresh(main.stock_price_times.get(symbol), max_age):
         return cached
@@ -155,10 +159,21 @@ def get_stock_price(symbol: str):
     if direct and is_fresh(direct[1], DIRECT_PRICE_TTL if direct[0] is not None else DIRECT_FAILURE_TTL):
         return direct[0]
 
-    last_quote = last_close(get_history(symbol, period="1d", interval="1m"))
+    df = get_history(symbol, period="1d", interval="1m")
+    last_quote = last_close(df)
 
     # Gardé à part : jamais dans prices, sinon il passerait pour un prix Finnhub
     direct_prices[symbol] = (last_quote, time.monotonic())
+
+    # Le ticker passait pour fermé mais a une bougie récente : le marché a rouvert. Le cache est mis à jour et le ticker
+    # sort des marchés fermés, pour que la boucle reprenne ses rafraîchissements toutes les 90s
+    last_bar = last_bar_time(df)
+
+    if closed and last_quote is not None and last_bar is not None and not is_market_closed(last_bar):
+        main.stock_price_cache[symbol] = last_quote
+        main.stock_price_times[symbol] = time.monotonic()
+        main.stock_last_bars[symbol] = last_bar
+        main.stock_market_closed.discard(symbol)
 
     return last_quote
 

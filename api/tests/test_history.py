@@ -282,3 +282,144 @@ class TestDirectFailureCache:
             finnhub_ws.get_stock_price("BZ=F")
 
         assert "BZ=F" not in finnhub_ws.prices
+
+
+# ─────────────────────────────────────────────
+# Prix strict (trades, ordres) : jamais le cache ~30 min d'un marché fermé
+# ─────────────────────────────────────────────
+def minute_bars_ending(end, price):
+    index = pd.date_range(end=end, periods=5, freq="1min")
+
+    return pd.DataFrame({"Close": [price] * 5}, index=index)
+
+
+class TestStrictPrice:
+    def _closed_ticker_cached(self, age, price=100.0, symbol="RHM.DE"):
+        """Ticker déclaré fermé, dont le cache yfinance a `age` secondes"""
+        import api.main as main
+
+        main.stock_price_cache[symbol] = price
+        main.stock_price_times[symbol] = time.monotonic() - age
+        main.stock_market_closed.add(symbol)
+
+        return main
+
+    def _fetch(self, end, price):
+        return patch("api.services.yahoo.fetch_history", return_value=minute_bars_ending(end, price))
+
+    def test_display_still_uses_the_long_closed_cache(self):
+        self._closed_ticker_cached(age=600)
+
+        with self._fetch(pd.Timestamp.now(tz="UTC"), 120.0) as dl:
+            assert finnhub_ws.get_stock_price("RHM.DE") == 100.0
+
+        dl.assert_not_called()  # l'optimisation reste pour l'affichage
+
+    def test_trade_does_not_use_a_closed_cache_older_than_the_normal_max_age(self):
+        self._closed_ticker_cached(age=600)
+
+        with self._fetch(pd.Timestamp.now(tz="UTC"), 120.0) as dl:
+            assert finnhub_ws.get_stock_price("RHM.DE", strict=True) == 120.0
+
+        dl.assert_called_once()
+
+    def test_trade_uses_a_recent_closed_cache(self):
+        self._closed_ticker_cached(age=30)
+
+        with self._fetch(pd.Timestamp.now(tz="UTC"), 120.0) as dl:
+            assert finnhub_ws.get_stock_price("RHM.DE", strict=True) == 100.0
+
+        dl.assert_not_called()
+
+    def test_reopened_market_goes_back_to_the_90s_refresh(self):
+        """La requête stricte voit une bougie récente : cache mis à jour, le ticker n'est plus « fermé »"""
+        main = self._closed_ticker_cached(age=600)
+
+        with self._fetch(pd.Timestamp.now(tz="UTC"), 120.0):
+            finnhub_ws.get_stock_price("RHM.DE", strict=True)
+
+        assert "RHM.DE" not in main.stock_market_closed
+        assert main.stock_price_cache["RHM.DE"] == 120.0
+        assert time.monotonic() - main.stock_price_times["RHM.DE"] < 5
+        assert main.stock_last_bars["RHM.DE"] is not None
+
+    def test_still_closed_market_stays_closed(self):
+        main = self._closed_ticker_cached(age=600)
+
+        with self._fetch(pd.Timestamp.now(tz="UTC") - pd.Timedelta(hours=10), 100.0):
+            assert finnhub_ws.get_stock_price("RHM.DE", strict=True) == 100.0
+
+        assert "RHM.DE" in main.stock_market_closed
+        assert time.monotonic() - main.stock_price_times["RHM.DE"] >= 600  # cache de la boucle pas touché
+
+    def test_direct_price_is_reused_by_the_next_strict_call(self):
+        """Le watcher passe toutes les minutes : le prix direct (60s) évite un téléchargement par passage et par ordre"""
+        self._closed_ticker_cached(age=600)
+
+        with self._fetch(pd.Timestamp.now(tz="UTC") - pd.Timedelta(hours=10), 100.0) as dl:
+            finnhub_ws.get_stock_price("RHM.DE", strict=True)
+            finnhub_ws.get_stock_price("RHM.DE", strict=True)
+
+        dl.assert_called_once()
+
+    def test_get_price_for_passes_strict_only_when_asked(self):
+        with patch("api.services.prices.get_stock_price", return_value=1.0) as gsp:
+            prices.get_price_for(stock())
+            prices.get_price_for(stock(), strict=True)
+
+        assert gsp.call_args_list[0].args == ("AAPL",) and gsp.call_args_list[0].kwargs == {}
+        assert gsp.call_args_list[1].kwargs == {"strict": True}
+
+    def test_get_prix_passes_strict(self, test_db):
+        from api.db.models import Asset
+
+        with test_db() as s:
+            asset_id = s.query(Asset).filter(Asset.symbol == "AAPL").first().id
+
+        with patch("api.services.prices.SessionLocal", test_db), \
+             patch("api.services.prices.get_stock_price", return_value=1.0) as gsp:
+            prices.get_prix(asset_id, strict=True)
+
+        assert gsp.call_args.kwargs == {"strict": True}
+
+
+# ─────────────────────────────────────────────
+# Prix d'hier (page d'actif, /price du bot) : la même clôture que le dashboard
+# ─────────────────────────────────────────────
+class TestYesterdayClose:
+    def _daily(self, closes):
+        import api.main as main
+
+        day = pd.Timestamp("2024-03-05 15:30", tz="America/New_York")
+        main.stock_last_bars["AAPL"] = day
+        index = pd.date_range(end=day.normalize(), periods=len(closes), freq="D")
+
+        return patch("api.services.prices.get_histories", return_value={"AAPL": pd.DataFrame({"Close": closes}, index=index)})
+
+    def test_same_value_as_the_dashboard_percentage(self):
+        import api.main as main
+
+        with self._daily([90.0, float("nan"), 95.0, 97.0]):
+            yesterday = prices.get_price_history(stock(), "1d")
+            dashboard = prices.get_previous_closes(["AAPL"], main.stock_last_bars)["AAPL"]
+
+        assert yesterday == dashboard == 95.0  # ligne vide ignorée des deux côtés
+
+    def test_downloaded_once_per_trading_day(self):
+        with self._daily([90.0, 95.0, 97.0]) as dl:
+            prices.get_price_history(stock(), "1d")
+            prices.get_price_history(stock(), "1d")
+
+        dl.assert_called_once()
+
+    def test_no_data_gives_zero(self):
+        with patch("api.services.prices.get_histories", return_value={"AAPL": pd.DataFrame()}):
+            assert prices.get_price_history(stock(), "1d") == 0.0
+
+    def test_crypto_yesterday_price_still_comes_from_binance(self):
+        with patch("api.services.prices.get_binance_history", return_value=[{"open": 50000.0}]) as dl, \
+             patch("api.services.prices.get_histories") as yahoo:
+            assert prices.get_price_history(crypto(), "1d") == 50000.0
+
+        dl.assert_called_once()
+        yahoo.assert_not_called()

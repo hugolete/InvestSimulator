@@ -393,8 +393,9 @@ def _record_lock_and_price_order(monkeypatch):
         calls.append("lock")
         real_begin_immediate(db)
 
-    def recording_get_prix(asset_id):
-        calls.append("price")
+    def recording_get_prix(asset_id, strict=False):
+        # un trade doit demander le prix strict (pas le cache ~30 min d'un marché fermé)
+        calls.append("price" if strict else "price (non strict)")
         return 100.0
 
     monkeypatch.setattr(trade, "begin_immediate", recording_begin_immediate)
@@ -422,7 +423,8 @@ def test_missing_price_is_refused_without_taking_the_write_lock(test_db, monkeyp
     with test_db() as s:
         user = make_user(s)
         calls = _record_lock_and_price_order(monkeypatch)
-        monkeypatch.setattr(trade, "get_prix", lambda asset_id: calls.append("price"))  # prix indisponible -> None
+        # prix indisponible -> None
+        monkeypatch.setattr(trade, "get_prix", lambda asset_id, strict=False: calls.append("price" if strict else "price (non strict)"))
 
         with pytest.raises(HTTPException) as exc:
             buy_asset(user, asset(s), 500.0, "USD", "test", s)

@@ -16,8 +16,13 @@ def minute_bars(end, n=5, price=100.0):
     return pd.DataFrame({"Close": [price] * n}, index=index)
 
 
-def daily_bars(closes):
-    return pd.DataFrame({"Close": closes}, index=pd.date_range("2024-01-01", periods=len(closes)))
+def daily_bars(closes, end=None):
+    """Clôtures journalières dont la dernière ligne est le jour `end` (défaut : DAY_1), à minuit heure de la place,
+    comme yfinance : la dernière ligne est le jour de bourse en cours."""
+    end = DAY_1 if end is None else end
+    index = pd.date_range(end=end.normalize(), periods=len(closes), freq="D")
+
+    return pd.DataFrame({"Close": closes}, index=index)
 
 
 def fake_asset(symbol, type_, id_):
@@ -46,7 +51,8 @@ class TestPreviousCloseCache:
 
     def test_downloaded_again_when_trading_day_changes(self):
         with patch("api.services.prices.get_histories",
-                   side_effect=[{"AAPL": daily_bars([90.0, 95.0, 97.0])}, {"AAPL": daily_bars([95.0, 97.0, 99.0])}]) as dl:
+                   side_effect=[{"AAPL": daily_bars([90.0, 95.0, 97.0])},
+                                {"AAPL": daily_bars([95.0, 97.0, 99.0], end=DAY_2)}]) as dl:
             assert prices.get_previous_closes(["AAPL"], {"AAPL": DAY_1}) == {"AAPL": 95.0}
             assert prices.get_previous_closes(["AAPL"], {"AAPL": DAY_2}) == {"AAPL": 97.0}
 
@@ -75,6 +81,34 @@ class TestPreviousCloseCache:
             assert prices.get_previous_closes(["AAPL"], {"AAPL": DAY_1}) == {"AAPL": 95.0}
 
         assert dl.call_count == 2
+
+    def test_daily_row_of_today_not_published_yet(self):
+        """Juste après l'ouverture : bougies 1 minute du jour, mais pas encore de ligne journalière du jour.
+        La dernière ligne est alors déjà la veille : c'est elle la clôture de la veille, pas l'avant-dernière."""
+        with patch("api.services.prices.get_histories",
+                   return_value={"AAPL": daily_bars([90.0, 95.0, 97.0], end=DAY_1)}):
+            assert prices.get_previous_closes(["AAPL"], {"AAPL": DAY_2}) == {"AAPL": 97.0}
+
+    def test_lagging_daily_row_is_not_cached_wrong_for_the_day(self):
+        """La valeur gardée pour le jour est la bonne : pas de clôture d'avant-hier figée toute la journée"""
+        with patch("api.services.prices.get_histories",
+                   return_value={"AAPL": daily_bars([90.0, 95.0, 97.0], end=DAY_1)}) as dl:
+            prices.get_previous_closes(["AAPL"], {"AAPL": DAY_2})
+            assert prices.get_previous_closes(["AAPL"], {"AAPL": DAY_2}) == {"AAPL": 97.0}
+
+        dl.assert_called_once()
+
+    def test_single_daily_row_before_today_is_enough(self):
+        with patch("api.services.prices.get_histories", return_value={"AAPL": daily_bars([97.0], end=DAY_1)}):
+            assert prices.get_previous_closes(["AAPL"], {"AAPL": DAY_2}) == {"AAPL": 97.0}
+
+    def test_single_daily_row_of_today_has_no_previous_close(self):
+        with patch("api.services.prices.get_histories", return_value={"AAPL": daily_bars([97.0], end=DAY_1)}):
+            assert prices.get_previous_closes(["AAPL"], {"AAPL": DAY_1}) == {"AAPL": None}
+
+    def test_unknown_trading_day_uses_second_to_last_row(self):
+        with patch("api.services.prices.get_histories", return_value={"AAPL": daily_bars([90.0, 95.0, 97.0])}):
+            assert prices.get_previous_closes(["AAPL"], {}) == {"AAPL": 95.0}
 
 
 class TestBulkPercentages:
