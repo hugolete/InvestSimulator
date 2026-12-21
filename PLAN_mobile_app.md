@@ -84,9 +84,9 @@ Deliberately **not** used: Redux/Zustand (React Query + one small context is eno
 
 ```
 mobile/
-  app.config.ts            # name, slug, icon, splash, android.usesCleartextTraffic (§9), extra
+  app.json                 # name, slug, icon, splash; cleartext plugin added in phase 8 (§9)
   .env.example             # EXPO_PUBLIC_API_URL=http://192.168.1.50:8000, EXPO_PUBLIC_API_KEY=
-  app/                     # Expo Router: one file = one screen
+  src/app/                 # Expo Router: one file = one screen (paths "app/..." below are under src/)
     _layout.tsx            # providers: QueryClient (persisted), ProfileProvider, fonts, theme, toast
     index.tsx              # profile picker (web "/")
     create-profile.tsx     # web "/create-profile"
@@ -139,7 +139,7 @@ Other screens:
 Every data screen has: a **skeleton** on first load, **pull-to-refresh**, an **error state with Retry**, an **empty state**, and the "last updated" stamp from the offline cache (§6). Lists use `FlatList`/`SectionList`, never `.map` inside a `ScrollView`, because there are ~50 assets and an unbounded ledger.
 
 ### 4.1 Profile picker (`app/index.tsx`)
-- `GET /api/profiles/`, shown as a list of tappable cards ("👤 Name · ID 3") instead of a `<select>`. A tap selects the profile, stores the ID and opens `(tabs)`.
+- `GET /api/profiles` (no trailing slash, unlike the web, which gets redirected), shown as a list of tappable cards ("👤 Name · ID 3") instead of a `<select>`. A tap selects the profile, stores the ID and opens `(tabs)`.
 - Buttons: "Create a new profile", and a small "Server settings" link (§9).
 - Empty state: "No profile yet", with the create button.
 - A failed connection shows the API URL in use and a "Server settings" button, the most likely fix on a LAN.
@@ -318,7 +318,7 @@ Nothing changes in the trading, tax or price logic.
 - **IP changes** after a router reboot: reserve the PC's IP in the router (DHCP reservation), and/or use the in-app Server settings screen (§4.11).
 - **Plain HTTP**
   - Expo Go (Android and iOS) allows it during development.
-  - The **standalone Android APK** blocks cleartext by default: set `android.usesCleartextTraffic: true` through the `expo-build-properties` plugin in `app.config.ts`. Acceptable only because the target is a private LAN; remove it once the API has HTTPS (§13).
+  - The **standalone Android APK** blocks cleartext by default: set `android.usesCleartextTraffic: true` through the `expo-build-properties` plugin in `app.json`. Acceptable only because the target is a private LAN; remove it once the API has HTTPS (§13).
 - **iOS**: the first request triggers the "Expo Go wants to find devices on your local network" prompt. It must be **allowed**, or every request fails silently.
 - **API key**: `EXPO_PUBLIC_API_KEY` is compiled into the bundle, like `REACT_APP_API_KEY` in the web build today. Anyone with the APK can extract it. That's acceptable on a home LAN and must be replaced by real authentication before any public exposure.
 - Same Wi-Fi for phone and PC; guest networks and "AP isolation" block the traffic.
@@ -333,6 +333,8 @@ React Native code is cross-platform: **one codebase runs on both**. What costs m
 |---|---|---|
 | Develop / daily use with **Expo Go** (PC running `npx expo start`, same Wi-Fi) | Free | **Free** (Expo Go from the App Store) |
 | Standalone app, no PC needed to launch it | **Free**: APK via `eas build -p android --profile preview` (EAS free tier) or locally with `npx expo run:android --variant release` (Android Studio) | Needs the **Apple Developer Program ($99/yr)** for ad-hoc/TestFlight, or a **Mac + free Apple ID** (Xcode sideload, re-sign every 7 days) |
+
+On a **physical iPhone**, Expo Go also requires the same free Expo account on the phone and in the CLI (`npx expo login`). Android doesn't.
 
 Since the backend is LAN-only, the PC has to be on anyway, so **Expo Go on the iPhone loses almost nothing**. Two constraints follow from that choice:
 1. **Only Expo Go-compatible libraries.** Every library in §1 qualifies. Any future native module (widgets, a custom native SDK) would force a dev build, which needs the paid account for iOS.
