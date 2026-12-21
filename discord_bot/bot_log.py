@@ -347,6 +347,11 @@ def run_embed(entry: dict) -> dict:
     if pre_check:
         spec["fields"].append(("🔎 Pre-buy check", truncate(pre_check.get("verification") or "*(no verification text)*", 800), False))
 
+    lessons = ((entry.get("self_critique") or {}).get("critique") or {}).get("lecons")
+
+    if lessons:
+        spec["fields"].append(("🔎 Autocritique", "\n".join(f"• {truncate(lesson, 300)}" for lesson in lessons), False))
+
     tools = tool_summary(entry.get("tool_calls"))
 
     if tools:

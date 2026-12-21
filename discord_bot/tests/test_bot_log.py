@@ -158,6 +158,13 @@ class TestRunEmbed:
         assert names[2:] == ["🔎 Pre-buy check", "🛠️ Tools (3 calls)"]
         assert spec["footer"] == "gemini-3.5-flash-lite · 4 API calls · 18,250 tokens"
 
+    def test_self_critique_lessons_come_before_tools(self):
+        entry = {**BUY_RUN, "self_critique": {"action_count": 5, "critique": {"lecons": ["Attendre les résultats", "Stop plus large"]}}}
+        fields = run_embed(entry)["fields"]
+
+        assert [name for name, _, _ in fields][-2:] == ["🔎 Autocritique", "🛠️ Tools (3 calls)"]
+        assert fields[-2][1] == "• Attendre les résultats\n• Stop plus large"
+
     def test_no_action_run(self):
         spec = run_embed(NO_ACTION_RUN)
 
