@@ -2,7 +2,8 @@
 # This file replaces every .gitignore for the upload, so secrets and generated
 # folders have to be excluded again here.
 /*
-!/mobile/
+# No trailing slash: EAS checks the folder as "mobile", which "!/mobile/" doesn't match
+!/mobile
 
 # Env files: the build gets its variables from the EAS "preview" environment
 .env
