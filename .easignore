@@ -1,0 +1,39 @@
+# What EAS Build uploads: the mobile app only.
+# This file replaces every .gitignore for the upload, so secrets and generated
+# folders have to be excluded again here.
+/*
+!/mobile/
+
+# Env files: the build gets its variables from the EAS "preview" environment
+.env
+.env.*
+
+# Dependencies and generated files
+node_modules/
+.expo/
+dist/
+web-build/
+expo-env.d.ts
+*.tsbuildinfo
+/mobile/ios/
+/mobile/android/
+/mobile/example
+.kotlin/
+.metro-health-check*
+*.log
+npm-debug.*
+yarn-debug.*
+yarn-error.*
+
+# Signing keys and certificates
+*.jks
+*.p8
+*.p12
+*.pem
+*.key
+*.mobileprovision
+
+# Local tooling
+.claude/
+.vscode/
+.idea/
