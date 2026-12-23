@@ -2,12 +2,23 @@
 
 Goal: a mobile app with the same features and tabs as the web frontend (`frontend/`): profile selection and creation, Dashboard, Markets/watchlist, asset page with buy/sell, Taxes with settlement, and profile settings. It talks to the **same FastAPI backend**, so there are no new business rules on the client. Two additions to the web feature set: **stop-loss / take-profit orders** (the API already supports them) and an **offline cache**.
 
-Status (22 Dec 2026): phases 0–7 are implemented and pass the automated tests; they still have to be checked on a phone. Left of phase 8: app icon and splash, and the first APK. Decisions taken on 21 Dec 2026 (see "Decisions").
+Status (23 Dec 2026): **the app is built and running from a standalone Android APK.** Phases 0–7 are done and were checked on a phone (`mobile/TEST_PLAN.md`), except the Taxes screens with tax actually due. Decisions taken on 21 Dec 2026 (see "Decisions").
+
+Still open:
+- App icon and splash screen (still the Expo template images), then a new build.
+- On the phone: settle a real amount once a profile owes taxes.
+- iPhone through Expo Go: not tried.
 
 Changes made while building:
 - The chart is drawn with `react-native-svg` (`src/components/PriceChart.tsx`); `react-native-gifted-charts` is not used.
 - The Dashboard tab is `(tabs)/dashboard.tsx`, not `(tabs)/index.tsx`, which had the same URL (`/`) as the profile picker and caused a redirect loop.
 - One `src/api/endpoints.ts` instead of one API file per resource.
+- The chart drag uses `react-native-gesture-handler`: a sideways movement belongs to the chart, a vertical swipe scrolls the page.
+- A root `.easignore` limits the EAS upload to `mobile/`. Building from the G: drive also needs `git config --global --add safe.directory G:/InvestSimulator/.git`.
+- App ID `com.investsimulator.app` is now fixed. `EXPO_PUBLIC_API_URL` and `EXPO_PUBLIC_API_KEY` live in the EAS `preview` environment.
+- Backend: trigger prices and trade unit prices keep 6 decimals under $1, and the buy/sell messages report the amount actually debited or credited. The web frontend shows 4 to 6 decimals under $1 too.
+
+To build a new APK, from `mobile/`: `npx eas-cli build --platform android --profile preview`.
 
 ---
 
@@ -396,17 +407,19 @@ Tests are written within each phase (domain tests in phases 4–6, component tes
 
 ## Web parity checklist
 
-- [ ] Profile list / select / persist / switch
-- [ ] Create profile with taxes on or off
-- [ ] Rename profile · Belgian taxes switch · show account ID
-- [ ] Header: name, total value, cash, Belgian taxes badge
-- [ ] Dashboard: 4 tiles (incl. taxes outstanding / after taxes / taxes off), positions, top markets
-- [ ] Markets: search, top markets, watchlist add/remove, all assets, prices
-- [ ] Asset: name/type/sector, price + change vs yesterday, chart with 8 periods
-- [ ] Buy (USD amount, Max, validation) · Sell (qty, Max, validation) · success/error messages
-- [ ] Position: qty, value, avg cost, unrealized and realized P&L
-- [ ] Taxes: summary tiles, by tax/year/asset, current-year detail, ledger with filters and pagination, disposals, settlements
-- [ ] Settle / receive credit: partial amount, rate, cash after, 409 refresh, idempotent request ID
-- [ ] Refresh rhythm: prices 30 s, performances 60 s, asset 30 s
-- [ ] *(new)* Stop-loss / take-profit: create, update, list, cancel
-- [ ] *(new)* Offline: cached data, offline banner, actions disabled
+Ticked = implemented. Notes say where a part has not been checked on a phone.
+
+- [x] Profile list / select / persist / switch
+- [x] Create profile with taxes on or off
+- [x] Rename profile · Belgian taxes switch · show account ID
+- [x] Header: name, total value, cash, Belgian taxes badge
+- [x] Dashboard: 4 tiles (incl. taxes outstanding / after taxes / taxes off), positions, top markets
+- [x] Markets: search, top markets, watchlist add/remove, all assets, prices
+- [x] Asset: name/type/sector, price + change vs yesterday, chart with 8 periods
+- [x] Buy (USD amount, Max, validation) · Sell (qty, Max, validation) · success/error messages
+- [x] Position: qty, value, avg cost, unrealized and realized P&L
+- [x] Taxes: summary tiles, by tax/year/asset, current-year detail, ledger with filters and pagination, disposals, settlements *(not checked on a phone with taxes due)*
+- [x] Settle / receive credit: partial amount, rate, cash after, 409 refresh, idempotent request ID *(automated tests only)*
+- [x] Refresh rhythm: prices 30 s, performances 60 s, asset 30 s
+- [x] *(new)* Stop-loss / take-profit: create, update, list, cancel
+- [x] *(new)* Offline: cached data, offline banner, actions disabled

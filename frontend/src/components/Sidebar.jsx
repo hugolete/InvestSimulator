@@ -1,6 +1,7 @@
 import React, {useCallback, useEffect, useState} from "react";
 import {useNavigate} from "react-router-dom";
 import {addFavorite, getFavorites, deleteFavorite} from "../api/favorites";
+import {fixedPrice} from "../format";
 import {Search, Star, TrendingUp, Plus, Minus, LayoutDashboard, ChevronRight, X, Receipt} from "lucide-react";
 
 // `assets` : actions, ETF et cryptos, chargés une seule fois par Dashboard
@@ -129,7 +130,7 @@ export default function Sidebar({isOpen, profileId, allPrices, assets = []}) {
                                     <div style={{ fontSize: "11px", color: "#94a3b8" }}>{asset.name}</div>
                                 </div>
                                 <span className="mono" style={{ fontSize: "13px", color: "#38bdf8" }}>
-                                    {allPrices[asset.symbol] ? `$${allPrices[asset.symbol].toFixed(2)}` : "—"}
+                                    {allPrices[asset.symbol] ? `$${fixedPrice(allPrices[asset.symbol])}` : "—"}
                                 </span>
                             </div>
                         ))}
@@ -215,7 +216,7 @@ export default function Sidebar({isOpen, profileId, allPrices, assets = []}) {
                                         </div>
                                         <div style={{ textAlign: "right" }}>
                                             <div className="mono" style={{ fontSize: "13px", fontWeight: "600", color: "#f8fafc" }}>
-                                                {price ? `$${price.toFixed(2)}` : "—"}
+                                                {price ? `$${fixedPrice(price)}` : "—"}
                                             </div>
                                         </div>
                                     </div>
@@ -301,7 +302,7 @@ export default function Sidebar({isOpen, profileId, allPrices, assets = []}) {
                                                 <div style={{ fontSize: "11px", color: "#94a3b8" }}>{asset.name}</div>
                                             </div>
                                             <span className="mono" style={{ fontSize: "13px", fontWeight: "600", color: "#f8fafc" }}>
-                                                {price ? `$${price.toFixed(2)}` : "—"}
+                                                {price ? `$${fixedPrice(price)}` : "—"}
                                             </span>
                                         </div>
                                     );
@@ -341,7 +342,7 @@ export default function Sidebar({isOpen, profileId, allPrices, assets = []}) {
                                             <div style={{ fontSize: "11px", color: "#94a3b8" }}>{asset.name}</div>
                                         </div>
                                         <span className="mono" style={{ fontSize: "13px", color: "#94a3b8" }}>
-                                            {price ? `$${price.toFixed(2)}` : "—"}
+                                            {price ? `$${fixedPrice(price)}` : "—"}
                                         </span>
                                     </div>
                                 );

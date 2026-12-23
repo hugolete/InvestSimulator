@@ -26,6 +26,11 @@ def ensure_positive_amount(value, label: str):
         raise HTTPException(status_code=400, detail=f"{label} invalide : doit être un nombre strictement positif")
 
 
+def round_price(price: float) -> float:
+    """Prix unitaire renvoyé aux clients : 2 décimales, 6 sous 1 $ (sinon 0,1312 $ devient 0,13 $)."""
+    return round(price, 2 if abs(price) >= 1 else 6)
+
+
 def book_tob_counter(db: Session, user, trade, tob) -> None:
     """Reporte la TOB qui vient d'être inscrite ((eur, usd) ou None) dans le compteur annuel."""
     if tob:
@@ -157,7 +162,7 @@ def buy_asset(user,asset,amount_fiat:float,currency:str,comment:str,db:Session):
 
         db.commit()
 
-        return round(asset_amount, 5), round(price, 2)
+        return round(asset_amount, 5), round_price(price)
     except Exception as e:
         db.rollback()
         raise e
@@ -261,7 +266,7 @@ def sell_asset(user,asset,amount_asset:float,currency:str,comment:str,db:Session
 
         db.commit()
 
-        return round(currency_amount, 2), round(price, 2)
+        return round(currency_amount, 2), round_price(price)
     except Exception as e:
         db.rollback()
         raise e

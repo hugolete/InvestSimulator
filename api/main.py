@@ -355,7 +355,8 @@ def buy_endpoint(user_id:int = Form(...), symbol:str = Form(...), amount_fiat:fl
 
     asset_amount, price = buy_asset(user,asset,amount_fiat,currency,comment,db)
 
-    total_price = asset_amount * price
+    # le montant débité, pas un produit recalculé sur des valeurs arrondies
+    total_price = amount_fiat
 
     return {
         "message": "Asset acheté avec succès",
@@ -388,7 +389,8 @@ def sell_endpoint(user_id:int = Form(...), symbol:str = Form(...), asset_amount:
     elif currency == "USD":
         symbol_currency = "$"
 
-    total_price = round(asset_amount * price,2)
+    # le montant crédité, pas un produit recalculé sur un prix arrondi
+    total_price = currency_amount
 
     return {
         "message": "Asset vendu avec succès",

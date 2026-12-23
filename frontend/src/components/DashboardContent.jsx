@@ -1,6 +1,7 @@
 import React, {useEffect, useState} from 'react';
 import PortfolioHeader from './PortfolioHeader';
 import {getAssetDailyPercentages} from "../api/assets";
+import {formatPrice} from "../format";
 import {useOutletContext, useNavigate} from "react-router-dom";
 import {TrendingUp, Briefcase, ArrowUpRight, ArrowDownRight} from "lucide-react";
 
@@ -117,7 +118,7 @@ function DashboardContent() {
                                         {pos.quantity.toFixed(4)}
                                     </div>
                                     <div className="mono" style={{ fontSize: "14px", color: "#cbd5e1" }}>
-                                        ${unitPrice.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                                        ${formatPrice(unitPrice)}
                                     </div>
                                     <div className="mono" style={{ fontSize: "14px", fontWeight: "600", color: "#f8fafc" }}>
                                         ${pos.worth.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
@@ -192,7 +193,7 @@ function DashboardContent() {
                                     </div>
                                 </div>
                                 <div className="mono" style={{ fontSize: "14px", fontWeight: "600", color: "#f8fafc" }}>
-                                    {price ? `$${price.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}` : "—"}
+                                    {price ? `$${formatPrice(price)}` : "—"}
                                 </div>
                                 <div style={{ display: "flex", alignItems: "center", gap: "4px", color: isPositive ? "#00c853" : "#ff3d00", fontWeight: "600" }}>
                                     {isPositive ? <ArrowUpRight size={16} /> : <ArrowDownRight size={16} />}

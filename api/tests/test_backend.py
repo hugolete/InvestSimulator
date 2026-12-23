@@ -2083,6 +2083,24 @@ class TestDeleteProfileEndpoint:
 
 
 # ─────────────────────────────────────────────
+# Tests : montants des messages d'achat / vente sur une crypto bon marché
+# ─────────────────────────────────────────────
+class TestCheapAssetTradeAmounts:
+    def test_sell_reports_the_credited_cash_and_the_precise_unit_price(self, client):
+        user_id = api_create_profile(client)
+        api_buy_btc(client, user_id, amount="1000", price=0.1312)
+
+        with patch("api.services.trade.get_prix", return_value=0.1312):
+            response = client.post("/api/sell", data={
+                "user_id": user_id, "symbol": "BTC", "asset_amount": "5000", "comment": "test"
+            })
+
+        assert response.status_code == 200
+        assert response.json()["price"] == "0.1312$"
+        assert response.json()["total_price"] == "656.0$"   # et non 5000 x 0.13 = 650
+
+
+# ─────────────────────────────────────────────
 # Tests : coût total après une vente partielle (P&L de /positions)
 # ─────────────────────────────────────────────
 class TestPartialSellCost:

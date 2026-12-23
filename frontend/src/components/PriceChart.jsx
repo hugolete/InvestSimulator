@@ -1,5 +1,6 @@
 import React from 'react';
 import { LineChart, Line, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, AreaChart, Area } from 'recharts';
+import { fixedPrice } from "../format";
 
 const PriceChart = ({ data, color = "#2962ff", period }) => {
     return (
@@ -32,7 +33,7 @@ const PriceChart = ({ data, color = "#2962ff", period }) => {
                             if (value >= 1000) {
                                 return `$${(value / 1000).toFixed(1)}k`;
                             }
-                            return `$${value.toFixed(2)}`;
+                            return `$${fixedPrice(value)}`;
                         }}
                         width={65}
                     />
@@ -57,7 +58,7 @@ const PriceChart = ({ data, color = "#2962ff", period }) => {
                                 minute: '2-digit'
                             });
                         }}
-                        formatter={(value) => [`$${parseFloat(value).toFixed(2)}`, "Prix"]}
+                        formatter={(value) => [`$${fixedPrice(value)}`, "Prix"]}
                     />
 
                     <Line

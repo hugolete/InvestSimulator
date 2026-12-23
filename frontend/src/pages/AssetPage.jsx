@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useState } from 'react';
 import { useParams, useOutletContext } from 'react-router-dom';
 import { buyAsset, fetchAssetData, fetchChartData, getAsset, sellAsset } from "../api/assets";
 import PriceChart from "../components/PriceChart";
+import { fixedPrice, formatPrice } from "../format";
 import { getProfileHistory } from "../api/profiles";
 import { TrendingUp, TrendingDown, DollarSign, ArrowUpRight, ArrowDownRight, Info, Wallet, ShieldCheck, X } from "lucide-react";
 
@@ -212,6 +213,8 @@ export default function AssetPage({ profileId }) {
     const yesterdayPrice = historyObject["1d"] || currentPrice;
     const yesterdayDiff = currentPrice - yesterdayPrice;
     const yesterdayPct = yesterdayPrice > 0 ? ((yesterdayDiff / yesterdayPrice) * 100).toFixed(2) : "0.00";
+    // La variation a la même précision que le prix
+    const diffText = Math.abs(currentPrice) < 1 ? fixedPrice(yesterdayDiff) : yesterdayDiff.toFixed(2);
     const isPositive = parseFloat(yesterdayPct) >= 0;
 
     const periods = [
@@ -259,7 +262,7 @@ export default function AssetPage({ profileId }) {
 
                     <div style={{ textAlign: 'right' }}>
                         <div className="mono" style={{ fontSize: '28px', fontWeight: '700', color: '#f8fafc' }}>
-                            ${currentPrice.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                            ${formatPrice(currentPrice)}
                         </div>
                         <div style={{
                             display: 'flex',
@@ -272,7 +275,7 @@ export default function AssetPage({ profileId }) {
                             marginTop: '4px'
                         }}>
                             {isPositive ? <ArrowUpRight size={18} /> : <ArrowDownRight size={18} />}
-                            <span className="mono">{isPositive ? "+" : ""}${yesterdayDiff.toFixed(2)} ({isPositive ? "+" : ""}{yesterdayPct}%)</span>
+                            <span className="mono">{isPositive ? "+" : ""}${diffText} ({isPositive ? "+" : ""}{yesterdayPct}%)</span>
                         </div>
                     </div>
                 </div>
@@ -377,7 +380,7 @@ export default function AssetPage({ profileId }) {
                         <div style={{ display: 'flex', justifyContent: 'space-between', borderBottom: '1px solid #1e293b', paddingBottom: '10px' }}>
                             <span style={{ color: '#94a3b8' }}>PRU moyen:</span>
                             <span className="mono" style={{ fontWeight: '600', color: '#f8fafc' }}>
-                                ${Number(finalPRU).toFixed(2)}
+                                ${fixedPrice(finalPRU)}
                             </span>
                         </div>
                         <div style={{ display: 'flex', justifyContent: 'space-between', borderBottom: '1px solid #1e293b', paddingBottom: '10px' }}>
