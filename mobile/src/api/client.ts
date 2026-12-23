@@ -1,12 +1,13 @@
 // Port of frontend/src/api/api.js, plus a timeout and a configurable base URL.
 import { API_KEY, getBaseUrl } from './config';
+import { translateError } from './errors';
 
 export const TIMEOUT_MS = 10_000;
 
 export class ApiError extends Error {
   constructor(
     message: string,
-    /** HTTP status, or 0 when the server could not be reached. */
+    /** HTTP status, or 0 without a usable answer (a write may still have been done). */
     readonly status: number,
     /** Raw FastAPI "detail" (the tax 409 sends {message, outstanding_eur}). */
     readonly detail: unknown = null,
@@ -63,17 +64,35 @@ export async function request<T>(path: string, options: RequestOptions = {}): Pr
       );
     }
 
+    // The API only answers 403 for a wrong key, with "Forbidden" as its whole explanation.
+    if (response.status === 403) {
+      throw new ApiError('API key refused. Check EXPO_PUBLIC_API_KEY', 403);
+    }
+
     if (!response.ok) {
       const body = await response.json().catch(() => null);
       const detail = body?.detail ?? null;
+      const message = formatErrorDetail(detail);
       throw new ApiError(
-        formatErrorDetail(detail) || `API error: ${response.status}`,
+        message ? translateError(message) : `API error: ${response.status}`,
         response.status,
         detail,
       );
     }
 
-    return (await response.json()) as T;
+    try {
+      return (await response.json()) as T;
+    } catch (error) {
+      // Status 0: the server accepted the request, but its answer is lost.
+      throw new ApiError(
+        controller.signal.aborted
+          ? 'The server did not answer in time'
+          : error instanceof SyntaxError
+            ? 'Unexpected answer from the server'
+            : 'The connection to the server was lost',
+        0,
+      );
+    }
   } finally {
     clearTimeout(timer);
   }

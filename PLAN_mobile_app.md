@@ -2,7 +2,12 @@
 
 Goal: a mobile app with the same features and tabs as the web frontend (`frontend/`): profile selection and creation, Dashboard, Markets/watchlist, asset page with buy/sell, Taxes with settlement, and profile settings. It talks to the **same FastAPI backend**, so there are no new business rules on the client. Two additions to the web feature set: **stop-loss / take-profit orders** (the API already supports them) and an **offline cache**.
 
-Status: plan only, nothing built. Decisions taken on 21 Dec 2026 (see "Decisions").
+Status (22 Dec 2026): phases 0–7 are implemented and pass the automated tests; they still have to be checked on a phone. Left of phase 8: app icon and splash, and the first APK. Decisions taken on 21 Dec 2026 (see "Decisions").
+
+Changes made while building:
+- The chart is drawn with `react-native-svg` (`src/components/PriceChart.tsx`); `react-native-gifted-charts` is not used.
+- The Dashboard tab is `(tabs)/dashboard.tsx`, not `(tabs)/index.tsx`, which had the same URL (`/`) as the profile picker and caused a redirect loop.
+- One `src/api/endpoints.ts` instead of one API file per resource.
 
 ---
 
@@ -93,7 +98,7 @@ mobile/
     server.tsx             # API URL + connection test (LAN IP changes, §9)
     (tabs)/
       _layout.tsx          # bottom tabs + shared header (name, total, cash)
-      index.tsx            # Dashboard
+      dashboard.tsx        # Dashboard
       markets.tsx          # Sidebar content: search, top, watchlist, all assets
       taxes.tsx            # Taxes
       profile.tsx          # profile info, tax switch, rename, switch profile

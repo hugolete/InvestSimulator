@@ -14,6 +14,21 @@ React Native (Expo) client for the InvestSimulator API. The roadmap is in [`../P
 Phone and PC must be on the same Wi-Fi, set to "Private" in Windows, with TCP 8000 and 8081
 allowed in the firewall.
 
+## Android APK
+
+The APK runs without the dev server (the backend must still be running).
+
+1. `npx eas-cli@latest login` (free Expo account).
+2. The build server does not receive the git-ignored `.env` file. Create both variables once in
+   the `preview` environment: `npx eas-cli@latest env:create` for `EXPO_PUBLIC_API_URL` and
+   `EXPO_PUBLIC_API_KEY`.
+3. `npx eas-cli@latest build -p android --profile preview`, then install the APK on the phone.
+
+The app ID `com.investsimulator.app` (in `app.json`) can't be changed after the first install
+without reinstalling.
+
+The APK allows plain HTTP (`usesCleartextTraffic`), acceptable only on a private network.
+
 ## Checks
 
 ```

@@ -374,6 +374,14 @@ class TestOrders:
             # 60000 * (1 - 0.10) = 54000
             assert "54000.00" in result
 
+    def test_trigger_price_keeps_6_decimals_under_one_dollar(self):
+        """2 décimales : un stop-loss à 1 % sous 0,1312 $ s'affichait 0.13, comme le prix"""
+        from api.services.orders import format_trigger_price
+
+        assert format_trigger_price(0.129888) == "0.129888"
+        assert format_trigger_price(1.0) == "1.00"
+        assert format_trigger_price(54000.126) == "54000.13"
+
     def test_invalid_order_type_raises(self, mock_user, mock_asset_btc):
         db = MagicMock()
 

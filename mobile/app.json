@@ -8,6 +8,7 @@
     "scheme": "investsimulator",
     "userInterfaceStyle": "dark",
     "android": {
+      "package": "com.investsimulator.app",
       "adaptiveIcon": {
         "backgroundColor": "#E6F4FE",
         "foregroundImage": "./assets/images/android-icon-foreground.png",
@@ -28,6 +29,14 @@
           "backgroundColor": "#0b0f19",
           "image": "./assets/images/splash-icon.png",
           "imageWidth": 76
+        }
+      ],
+      [
+        "expo-build-properties",
+        {
+          "android": {
+            "usesCleartextTraffic": true
+          }
         }
       ]
     ],

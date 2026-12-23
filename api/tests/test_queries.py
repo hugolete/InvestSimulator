@@ -123,6 +123,13 @@ class TestPositionsAndOrders:
         assert sorted((o["symbol"], o["type"]) for o in data) == [("AAPL", "TAKE_PROFIT"), ("BTC", "STOP_LOSS")]
         assert len(queries) == 1
 
+    def test_orders_keep_the_precision_of_a_cheap_asset(self, client, seeded):
+        with seeded() as s:
+            s.add(Order(user_id=2, asset_id=1, order_type="STOP_LOSS", target_percentage=1.0, trigger_price=0.1298884, quantity=1.0))
+            s.commit()
+
+        assert client.get("/api/profiles/2/orders").json()[0]["trigger_price"] == 0.129888
+
 
 class TestCheckTriggers:
     def test_orders_load_with_asset_and_user_in_one_query(self, seeded):

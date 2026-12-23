@@ -7,7 +7,7 @@ import uvicorn
 from dotenv import load_dotenv
 from fastapi import FastAPI, Depends, HTTPException, Form, Header, Query
 from sqlalchemy.orm import Session, joinedload
-from api.services.orders import check_triggers, set_protection, delete_order
+from api.services.orders import check_triggers, set_protection, delete_order, format_trigger_price
 from .db.models import Asset, User, Trade, UserPosition, Order
 from .db.db import get_db, engine, SessionLocal
 from .db.schema_check import check_schema_is_current
@@ -696,7 +696,7 @@ def get_user_orders(user_id: int, db: Session = Depends(get_db)):
             "symbol": order.asset.symbol,
             "type": order.order_type,
             "target_perc": order.target_percentage,
-            "trigger_price": round(order.trigger_price, 2),
+            "trigger_price": float(format_trigger_price(order.trigger_price)),
             "quantity": order.quantity
         })
 

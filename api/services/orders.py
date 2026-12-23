@@ -35,6 +35,11 @@ def validate_quantity(db: Session, user_id: int, asset_id: int, quantity: float)
         raise HTTPException(status_code=400, detail=f"Quantité supérieure à vos avoirs ({held:g} disponibles)")
 
 
+def format_trigger_price(price: float) -> str:
+    """2 décimales, 6 sous 1 $ : sinon le seuil d'une crypto à 0,13 $ se confond avec son prix."""
+    return f"{price:.2f}" if abs(price) >= 1 else f"{price:.6f}"
+
+
 def set_protection(user, asset, order_type: str, percentage: float, quantity: float, db: Session):
     order_type = normalize_order_type(order_type)
     validate_percentage(percentage)
@@ -78,7 +83,7 @@ def set_protection(user, asset, order_type: str, percentage: float, quantity: fl
 
     db.commit()
 
-    return f"{order_type} configuré à {trigger_price:.2f} ({percentage}%)"
+    return f"{order_type} configuré à {format_trigger_price(trigger_price)} ({percentage}%)"
 
 
 def delete_order(user_id: int, order_id: int, db: Session):

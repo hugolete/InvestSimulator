@@ -1,9 +1,15 @@
+import { useQueryClient } from '@tanstack/react-query';
+import { router } from 'expo-router';
 import { useEffect, useState } from 'react';
 import { ScrollView, StyleSheet, Text, TextInput } from 'react-native';
 
 import { ApiError, request } from '@/api/client';
 import { API_KEY, DEFAULT_BASE_URL, getBaseUrl, normalizeBaseUrl, setBaseUrl } from '@/api/config';
+import type { Profile, ProfileSummary } from '@/api/types';
 import { Button } from '@/components/Button';
+import { useToast } from '@/components/Toast';
+import { keys } from '@/queries/hooks';
+import { useProfileState } from '@/state/ProfileContext';
 import { colors, fonts, radius, spacing } from '@/theme/tokens';
 
 type Status = { ok: boolean; message: string } | null;
@@ -22,6 +28,10 @@ export default function ServerScreen() {
   const [url, setUrl] = useState('');
   const [status, setStatus] = useState<Status>(null);
   const [testing, setTesting] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const queryClient = useQueryClient();
+  const { profileId, clearProfile } = useProfileState();
+  const toast = useToast();
 
   useEffect(() => {
     getBaseUrl().then(setUrl);
@@ -40,9 +50,37 @@ export default function ServerScreen() {
     }
   };
 
+  /** Often only the PC's IP changed: the profile is kept if this server has it, with its name. */
+  const hasSelectedProfile = async (baseUrl: string) => {
+    const name = queryClient.getQueryData<Profile>(keys.profile(profileId))?.profileName;
+    try {
+      const profiles = await request<ProfileSummary[]>('/api/profiles', { baseUrl });
+      return profiles.some((p) => p.id === profileId && p.name === name);
+    } catch {
+      return false;
+    }
+  };
+
   const save = async () => {
+    setSaving(true);
+    const next = normalizeBaseUrl(url) || DEFAULT_BASE_URL;
+    const changed = next !== (await getBaseUrl());
+    // On another server the same ID can be someone else: checked before the address is used.
+    const keep = !changed || profileId === null || (await hasSelectedProfile(next));
+    if (!keep) clearProfile();
     setUrl(await setBaseUrl(url));
-    setStatus({ ok: true, message: 'Saved' });
+    // Another server has other data: drop what was loaded and reload.
+    queryClient.resetQueries();
+    setSaving(false);
+
+    if (keep) {
+      setStatus({ ok: true, message: 'Saved' });
+      return;
+    }
+    toast('Address saved. Choose your profile again.');
+    // The tabs underneath lead to the picker, now that no profile is selected.
+    if (router.canGoBack()) router.back();
+    else router.replace('/');
   };
 
   return (
@@ -69,7 +107,7 @@ export default function ServerScreen() {
         <Text style={styles.warning}>No API key: set EXPO_PUBLIC_API_KEY in mobile/.env.</Text>
       )}
       <Button title="Test connection" onPress={test} loading={testing} />
-      <Button title="Save" onPress={save} variant="ghost" />
+      <Button title="Save" onPress={save} variant="ghost" loading={saving} />
       {status && (
         <Text
           accessibilityRole="alert"

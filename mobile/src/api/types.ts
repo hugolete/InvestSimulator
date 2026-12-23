@@ -58,7 +58,8 @@ export interface Performance {
 export interface ChartResponse {
   symbol: string;
   period: string;
-  data: { timestamp: string; close: number }[];
+  /** timestamp: Unix milliseconds. */
+  data: { timestamp: number | string; close: number }[];
   latest_price: number;
 }
 

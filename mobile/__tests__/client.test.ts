@@ -52,6 +52,32 @@ test('apiForm sends strings and lets fetch set the content type', async () => {
   expect(fetchMock.mock.calls[0][1].headers).not.toHaveProperty('Content-Type');
 });
 
+test('an answer lost or unreadable halfway is an ApiError 0, like an unreachable server', async () => {
+  const answer = (error: Error) =>
+    jest.fn().mockResolvedValue({ ok: true, status: 200, json: () => Promise.reject(error) });
+
+  global.fetch = answer(new TypeError('Network request failed'));
+  await expect(apiGet('/api')).rejects.toMatchObject({
+    name: 'ApiError',
+    status: 0,
+    message: 'The connection to the server was lost',
+  });
+
+  global.fetch = answer(new SyntaxError('JSON Parse error'));
+  await expect(apiGet('/api')).rejects.toMatchObject({
+    status: 0,
+    message: 'Unexpected answer from the server',
+  });
+});
+
+test('a wrong API key is explained', async () => {
+  global.fetch = respond(403, { detail: 'Forbidden' });
+  await expect(apiGet('/api')).rejects.toMatchObject({
+    status: 403,
+    message: expect.stringContaining('API key refused'),
+  });
+});
+
 test('a server that never answers times out with status 0', async () => {
   jest.useFakeTimers();
   global.fetch = jest.fn(
