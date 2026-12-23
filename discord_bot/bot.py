@@ -6,7 +6,9 @@ from discord.ext import commands
 from discord import app_commands
 import aiohttp
 from dotenv import load_dotenv
-from bot_log import LogUnavailable, get_log_path, read_entries, entries_for_day, run_embed, day_embed, entry_datetime
+from bot_log import (
+    LogUnavailable, get_log_path, read_entries, entries_for_day, last_run_day_before, run_embed, day_embed, entry_datetime,
+)
 from tax_format import format_taxes_embed, format_settle_preview, format_settle_result, portfolio_tax_fields, fmt_eur
 
 load_dotenv()
@@ -637,7 +639,7 @@ async def remove_favorite(interaction: discord.Interaction, user_id: int, symbol
     await interaction.followup.send(f"🗑️ **{symbol.upper()}** removed from favorites for profile `{user_id}`.")
 
 
-# ── /bot_last, /bot_today (decisions.log of the trading bot) ─────────────────
+# ── /bot_last, /bot_today, /bot_yesterday (decisions.log of the trading bot) ──
 
 def to_embed(spec: dict) -> discord.Embed:
     embed = discord.Embed(title=spec["title"], description=spec["description"], color=spec["color"])
@@ -651,11 +653,9 @@ def to_embed(spec: dict) -> discord.Embed:
     return embed
 
 
-async def load_today_runs():
-    """(today's entries, every entry). Reads the file in a thread so the bot isn't blocked."""
-    entries = await asyncio.to_thread(read_entries, get_log_path())
-
-    return entries_for_day(entries, date.today()), entries
+async def load_runs() -> list:
+    """Every run in the log, oldest first. Reads the file in a thread so the bot isn't blocked."""
+    return await asyncio.to_thread(read_entries, get_log_path())
 
 
 def no_run_today_message(entries: list) -> str:
@@ -663,26 +663,37 @@ def no_run_today_message(entries: list) -> str:
     last = entry_datetime(entries[-1]) if entries else None
 
     if last:
-        message += f" Last run: **{last.strftime('%d/%m/%Y %H:%M')}**."
+        message += f" Last run: **{last.strftime('%d/%m/%Y %H:%M')}** (see /bot_last or /bot_yesterday)."
 
     return message
 
 
-@bot.tree.command(name="bot_last", description="Details of the trading bot's latest run today")
+async def send_day(interaction: discord.Interaction, entries: list, day: date, details: bool):
+    """Summary of the day's runs, then each run in full if details is set."""
+    runs = entries_for_day(entries, day)
+    await interaction.followup.send(embed=to_embed(day_embed(runs, day)))
+
+    # Discord caps a message at 6000 characters of embeds: one message per run
+    if details:
+        for entry in runs:
+            await interaction.followup.send(embed=to_embed(run_embed(entry)))
+
+
+@bot.tree.command(name="bot_last", description="Details of the trading bot's latest run, whatever its day")
 async def bot_last(interaction: discord.Interaction):
     await interaction.response.defer()
 
     try:
-        today_runs, entries = await load_today_runs()
+        entries = await load_runs()
     except (LogUnavailable, OSError) as e:
         await interaction.followup.send(f"Error: {e}")
         return
 
-    if not today_runs:
-        await interaction.followup.send(no_run_today_message(entries))
+    if not entries:
+        await interaction.followup.send("💤 The trading bot has no logged run yet.")
         return
 
-    await interaction.followup.send(embed=to_embed(run_embed(today_runs[-1])))
+    await interaction.followup.send(embed=to_embed(run_embed(entries[-1])))
 
 
 @bot.tree.command(name="bot_today", description="Every run of the trading bot today")
@@ -691,21 +702,39 @@ async def bot_today(interaction: discord.Interaction, details: bool = False):
     await interaction.response.defer()
 
     try:
-        today_runs, entries = await load_today_runs()
+        entries = await load_runs()
     except (LogUnavailable, OSError) as e:
         await interaction.followup.send(f"Error: {e}")
         return
 
-    if not today_runs:
+    today = date.today()
+
+    if not entries_for_day(entries, today):
         await interaction.followup.send(no_run_today_message(entries))
         return
 
-    await interaction.followup.send(embed=to_embed(day_embed(today_runs, date.today())))
+    await send_day(interaction, entries, today, details)
 
-    # Discord caps a message at 6000 characters of embeds: one message per run
-    if details:
-        for entry in today_runs:
-            await interaction.followup.send(embed=to_embed(run_embed(entry)))
+
+@bot.tree.command(name="bot_yesterday", description="Every run of the trading bot on the last day it ran before today")
+@app_commands.describe(details="Also send the full details of each run (one message per run)")
+async def bot_yesterday(interaction: discord.Interaction, details: bool = False):
+    await interaction.response.defer()
+
+    try:
+        entries = await load_runs()
+    except (LogUnavailable, OSError) as e:
+        await interaction.followup.send(f"Error: {e}")
+        return
+
+    # Not strictly yesterday: weekends and market holidays have no run
+    day = last_run_day_before(entries, date.today())
+
+    if day is None:
+        await interaction.followup.send("💤 The trading bot has no logged run before today.")
+        return
+
+    await send_day(interaction, entries, day, details)
 
 
 # ── /taxes, /settle_taxes ─────────────────────────────────────────────────────

@@ -97,6 +97,13 @@ def entries_for_day(entries: list, day: date) -> list:
     return result
 
 
+def last_run_day_before(entries: list, day: date) -> date | None:
+    """Latest day before `day` with at least one run (on a Monday: Friday), or None."""
+    days = [moment.date() for moment in map(entry_datetime, entries) if moment and moment.date() < day]
+
+    return max(days, default=None)
+
+
 # ── small formatting helpers ──────────────────────────────────────────────────
 
 def truncate(text, limit: int) -> str:

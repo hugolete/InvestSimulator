@@ -1,6 +1,7 @@
 """Appels API des commandes du bot (api_get mocké, interaction factice)."""
 import asyncio
 import sys
+from datetime import date
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -151,3 +152,60 @@ class TestPriceCommand:
         embed = interaction.followup.send.call_args.kwargs["embed"]
 
         assert [f.name for f in embed.fields] == ["Price", "Type", "1H", "1D", "1W", "1M"]
+
+
+def make_run(timestamp):
+    return {"timestamp": timestamp, "model": "gemini", "dry_run": False, "comment": "Rien à faire.", "results": []}
+
+
+class TestTradingBotCommands:
+    THURSDAY = make_run("2026-12-17T20:45:00")
+    FRIDAY = [make_run("2026-12-18T14:45:00"), make_run("2026-12-18T20:45:00")]
+    MONDAY = make_run("2026-12-21T14:45:00")
+
+    def run_on_monday(self, command, entries, **kwargs):
+        """Exécute la commande un lundi (21/12/2026) avec ces runs dans le log ; renvoie les messages envoyés."""
+        with patch.object(bot, "load_runs", AsyncMock(return_value=entries)), patch.object(bot, "date") as fake_date:
+            fake_date.today.return_value = date(2026, 12, 21)
+            interaction = run_command(command, **kwargs)
+
+        return interaction.followup.send.call_args_list
+
+    def test_last_shows_the_latest_run_of_a_previous_day(self):
+        sent = self.run_on_monday(bot.bot_last, [self.THURSDAY, *self.FRIDAY])
+
+        assert len(sent) == 1
+        assert "18/12/2026 20:45" in sent[0].kwargs["embed"].title
+
+    def test_last_with_an_empty_log(self):
+        sent = self.run_on_monday(bot.bot_last, [])
+
+        assert "no logged run" in sent[0].args[0]
+
+    def test_yesterday_on_a_monday_shows_friday(self):
+        sent = self.run_on_monday(bot.bot_yesterday, [self.THURSDAY, *self.FRIDAY, self.MONDAY])
+
+        assert len(sent) == 1
+        assert "18/12/2026" in sent[0].kwargs["embed"].title
+        assert len(sent[0].kwargs["embed"].description.split("\n")) == 2
+
+    def test_yesterday_details_adds_one_message_per_run(self):
+        sent = self.run_on_monday(bot.bot_yesterday, [self.THURSDAY, *self.FRIDAY], details=True)
+
+        assert [s.kwargs["embed"].title[-5:] for s in sent[1:]] == ["14:45", "20:45"]
+
+    def test_yesterday_without_previous_run(self):
+        sent = self.run_on_monday(bot.bot_yesterday, [self.MONDAY])
+
+        assert "no logged run before today" in sent[0].args[0]
+
+    def test_today_shows_only_today(self):
+        sent = self.run_on_monday(bot.bot_today, [*self.FRIDAY, self.MONDAY], details=True)
+
+        assert len(sent) == 2
+        assert "21/12/2026" in sent[0].kwargs["embed"].title
+
+    def test_today_without_run_points_to_the_other_commands(self):
+        sent = self.run_on_monday(bot.bot_today, self.FRIDAY)
+
+        assert "18/12/2026 20:45" in sent[0].args[0] and "/bot_yesterday" in sent[0].args[0]
